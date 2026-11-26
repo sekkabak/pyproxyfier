@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-proxyfier"
+version = "0.1.0"
+description = "Windows Proxifier-lite: WinDivert DNS/TCP MITM with local MOCK/BLOCK/DIRECT"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "python-proxyfier" }]
+dependencies = [
+    "pydivert",
+    "cryptography",
+    "PyYAML",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+proxyfier = "proxyfier.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["proxyfier*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

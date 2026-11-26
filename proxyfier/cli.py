@@ -1,0 +1,351 @@
+"""CLI for python-proxyfier.
+
+Subcommands:
+  run           Start DNS MITM + TCP divert + TLS MITM (requires elevation)
+  install-ca    Install local CA into Current User Trusted Root
+  uninstall-ca  Remove local CA from Current User Trusted Root
+  doctor        Check elevation, WinDivert, CA, rules
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _fail(message: str, *, code: int = 1) -> int:
+    print(message, file=sys.stderr)
+    return code
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Start the elevated divert/MITM service."""
+    from proxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
+    from proxyfier.rules import RuleEngine, RuleValidationError
+    from proxyfier.tcp_divert import TcpDivert, ports_from_rules
+    from proxyfier.tls_mitm import start_mock_server
+
+    if sys.platform != "win32":
+        return _fail("proxyfier run is only supported on Windows")
+
+    if not is_admin():
+        return _fail(
+            "proxyfier run requires Administrator elevation (WinDivert).",
+            code=1,
+        )
+
+    rules_path = Path(args.rules)
+    try:
+        engine = RuleEngine.from_yaml_file(rules_path)
+    except FileNotFoundError:
+        return _fail(f"Rules file not found: {rules_path}")
+    except RuleValidationError as exc:
+        return _fail(f"Invalid rules YAML: {exc}")
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+    fake_map = FakeIpMap()
+    dns = DnsMitm.from_rule_engine(engine, fake_ip_map=fake_map)
+    for hostname in dns.hosts:
+        fake_map.allocate(hostname)
+
+    hosts_fb_applied = False
+    if args.hosts_fallback:
+        from proxyfier.hosts_fallback import apply_hosts_fallback, remove_hosts_fallback
+
+        try:
+            rows = apply_hosts_fallback(
+                fake_map, dns.hosts, ip_override="127.0.0.1"
+            )
+            hosts_fb_applied = True
+            for host, ip in rows:
+                logging.getLogger(__name__).info(
+                    "hosts fallback: %s -> %s", host, ip
+                )
+        except OSError as exc:
+            return _fail(
+                f"Failed to update hosts file for ruled names ({exc}). "
+                "Ensure this shell is elevated, or pass --no-hosts-fallback "
+                "if your resolver only uses UDP/TCP port 53."
+            )
+    tcp = TcpDivert(
+        fake_ip_map=fake_map,
+        mitm_port=0,
+        ruled_ports=ports_from_rules(engine),
+    )
+    from proxyfier.certs import start_crl_http_server
+
+    try:
+        crl_thread = start_crl_http_server()
+    except OSError as exc:
+        return _fail(f"Failed to start CRL server on 127.0.0.1:9080 ({exc})")
+
+    listen_port = 443 if args.hosts_fallback else 0
+    mock = start_mock_server(
+        "127.0.0.1",
+        listen_port,
+        engine,
+        repo_root=REPO_ROOT,
+        match_port=443,
+        process_name_provider=tcp.resolve_process_name,
+    )
+    tcp.mitm_port = mock.port
+
+    try:
+        dns.start()
+        tcp.start()
+    except Exception as exc:  # noqa: BLE001
+        mock.stop()
+        getattr(crl_thread, "httpd").shutdown()
+        if hosts_fb_applied:
+            from proxyfier.hosts_fallback import remove_hosts_fallback
+
+            try:
+                remove_hosts_fallback()
+            except OSError:
+                pass
+        return _fail(f"Failed to start WinDivert loops: {exc}")
+
+    print(
+        f"proxyfier running (rules={rules_path}, MITM 127.0.0.1:{mock.port}). "
+        "Press Ctrl+C to stop."
+    )
+
+    stop = False
+
+    def _sig(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _sig)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _sig)
+
+    try:
+        while not stop:
+            time.sleep(0.5)
+    finally:
+        tcp.stop()
+        dns.stop()
+        mock.stop()
+        getattr(crl_thread, "httpd").shutdown()
+        if hosts_fb_applied:
+            from proxyfier.hosts_fallback import remove_hosts_fallback
+
+            try:
+                remove_hosts_fallback()
+            except OSError as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not restore hosts file: %s", exc
+                )
+    return 0
+
+
+def _check_pydivert() -> tuple[bool, str]:
+    try:
+        import pydivert  # noqa: F401
+    except ImportError:
+        return False, "pydivert not installed (pip install -e '.[dev]')"
+    try:
+        d = pydivert.WinDivert("false")
+        d.open()
+        d.close()
+        return True, "WinDivert driver ok"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"WinDivert open failed: {exc}"
+
+
+def _validate_mock_assets(engine) -> list[str]:
+    issues: list[str] = []
+    from proxyfier.rules import Action
+
+    for rule in engine.rules:
+        if rule.action is Action.MOCK and rule.mock is not None:
+            path = Path(rule.mock.file)
+            if not path.is_absolute():
+                path = REPO_ROOT / path
+            if not path.is_file():
+                issues.append(f"MOCK asset missing for rule {rule.name!r}: {path}")
+    return issues
+
+
+def cmd_install_ca(_args: argparse.Namespace) -> int:
+    """Install the local CA into Current User Trusted Root."""
+    from proxyfier import certs
+
+    try:
+        certs.ensure_ca()
+        certs.install_ca()
+    except Exception as exc:  # noqa: BLE001 — surface to CLI
+        print(f"install-ca failed: {exc}", file=sys.stderr)
+        return 1
+    cert_path, _ = certs.get_ca_paths()
+    print(f"CA installed into Current User Trusted Root: {cert_path}")
+    return 0
+
+
+def cmd_uninstall_ca(_args: argparse.Namespace) -> int:
+    """Remove the local CA from Current User Trusted Root."""
+    from proxyfier import certs
+
+    try:
+        certs.uninstall_ca()
+    except Exception as exc:  # noqa: BLE001 — surface to CLI
+        print(f"uninstall-ca failed: {exc}", file=sys.stderr)
+        return 1
+    print("CA removed from Current User Trusted Root (if it was present).")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Diagnose elevation, WinDivert driver, CA trust, and rules file."""
+    from proxyfier import certs
+    from proxyfier.dns_mitm import is_admin
+    from proxyfier.rules import RuleEngine, RuleValidationError
+
+    ok = True
+    if sys.platform != "win32":
+        print("Platform: not Windows (doctor checks are Windows-oriented)")
+        ok = False
+    else:
+        print(f"Administrator: {'yes' if is_admin() else 'no (required for run)'}")
+        if not is_admin():
+            ok = False
+
+    wd_ok, wd_msg = _check_pydivert()
+    print(f"WinDivert: {'ok' if wd_ok else 'FAIL'} ({wd_msg})")
+    if not wd_ok:
+        ok = False
+
+    cert_path, key_path = certs.get_ca_paths()
+    ca_on_disk = cert_path.is_file() and key_path.is_file()
+    print(f"CA files: {'ok' if ca_on_disk else 'missing'} ({cert_path})")
+    if not ca_on_disk:
+        ok = False
+
+    if sys.platform == "win32":
+        installed = certs.is_ca_installed()
+        print(f"CA in Current User Root: {'yes' if installed else 'no'}")
+        if ca_on_disk and not installed:
+            print(
+                "Hint: run `python -m proxyfier install-ca` and click Yes on the "
+                "Windows Root CA trust dialog if it appears."
+            )
+            ok = False
+    else:
+        print("CA in Current User Root: n/a (non-Windows)")
+
+    rules_path = Path(args.rules)
+    try:
+        engine = RuleEngine.from_yaml_file(rules_path)
+        print(f"Rules: ok ({rules_path}, {len(engine.rules)} rule(s))")
+        assets = _validate_mock_assets(engine)
+        for msg in assets:
+            print(f"  WARN {msg}")
+            ok = False
+    except FileNotFoundError:
+        print(f"Rules: missing ({rules_path})")
+        ok = False
+    except RuleValidationError as exc:
+        print(f"Rules: invalid — {exc}")
+        ok = False
+
+    jquery = REPO_ROOT / "assets" / "jquery.min.js"
+    print(
+        f"jQuery asset: {'ok' if jquery.is_file() else 'missing'} ({jquery})"
+    )
+    if not jquery.is_file():
+        ok = False
+
+    if sys.platform == "win32":
+        doh_active = _windows_doh_may_bypass_udp_dns()
+        if doh_active:
+            print(
+                "DNS-over-HTTPS: likely enabled — raw UDP/53 MITM may not see "
+                "queries; keep --hosts-fallback on for `run` (default)."
+            )
+
+    return 0 if ok else 1
+
+
+def _windows_doh_may_bypass_udp_dns() -> bool:
+    """Best-effort: True when Windows encrypted DNS templates are configured."""
+    import subprocess
+
+    try:
+        ps = (
+            "(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue | "
+            "Measure-Object).Count -gt 0"
+        )
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return r.returncode == 0 and r.stdout.strip().lower() == "true"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="proxyfier",
+        description="Windows Proxifier-lite (WinDivert DNS/TCP MITM, local MOCK/BLOCK/DIRECT)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Start divert/MITM service (admin required)")
+    p_run.add_argument(
+        "--rules",
+        default="config/rules.yaml",
+        help="Path to rules YAML (default: config/rules.yaml)",
+    )
+    p_run.add_argument(
+        "--hosts-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Map ruled hosts in the system hosts file (default: on). Needed when "
+            "Windows uses DNS-over-HTTPS, which bypasses WinDivert UDP/53."
+        ),
+    )
+    p_run.set_defaults(func=cmd_run)
+
+    p_install = sub.add_parser("install-ca", help="Install local CA into Current User Root")
+    p_install.set_defaults(func=cmd_install_ca)
+
+    p_uninstall = sub.add_parser(
+        "uninstall-ca", help="Remove local CA from Current User Root"
+    )
+    p_uninstall.set_defaults(func=cmd_uninstall_ca)
+
+    p_doctor = sub.add_parser("doctor", help="Check deps, elevation, CA, rules")
+    p_doctor.add_argument(
+        "--rules",
+        default="config/rules.yaml",
+        help="Path to rules YAML to validate (default: config/rules.yaml)",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,498 @@
+"""Local HTTPS mock origin server (TLS terminate + MOCK/BLOCK/DIRECT).
+
+Historical module name ``tls_mitm``: this is a local HTTPS server that answers
+rule-engine actions. Packet diversion and Windows CA install are out of scope.
+
+On each connection:
+  1. SNI → ``issue_leaf(sni)`` for the TLS certificate
+  2. Parse HTTP/1.1 request line for path
+  3. ``engine.match(process, host=sni, port=match_port, path=path)``
+  4. MOCK / BLOCK / DIRECT (or no-match) HTTP response
+"""
+
+from __future__ import annotations
+
+import logging
+import socket
+import ssl
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from proxyfier.certs import ensure_ca, issue_leaf
+from proxyfier.rules import Action
+
+if TYPE_CHECKING:
+    from proxyfier.rules import Rule, RuleEngine
+
+logger = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Logical HTTPS destination port used for rule matching when the listener
+# binds to an ephemeral/non-443 port (tests, or divert target).
+DEFAULT_MATCH_PORT = 443
+
+ProcessNameProvider = Callable[[tuple[str, int]], str]
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    reason: str
+    body: bytes
+    content_type: str | None = None
+
+
+class MockHttpsServer:
+    """Threaded TLS HTTP/1.1 server handle returned by :func:`start_mock_server`."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        thread: threading.Thread,
+        *,
+        bind_host: str,
+        port: int,
+        stop_event: threading.Event,
+    ) -> None:
+        self._sock = sock
+        self._thread = thread
+        self._bind_host = bind_host
+        self._port = port
+        self._stop_event = stop_event
+
+    @property
+    def host(self) -> str:
+        return self._bind_host
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop accepting connections and join the server thread."""
+        self._stop_event.set()
+        try:
+            # Unblock accept() with a self-connect when possible.
+            with socket.create_connection((self._bind_host, self._port), timeout=0.5):
+                pass
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=timeout)
+
+
+def start_mock_server(
+    bind_host: str,
+    bind_port: int,
+    rule_engine: RuleEngine,
+    *,
+    process_name: str = "*",
+    process_name_provider: ProcessNameProvider | None = None,
+    repo_root: Path | str | None = None,
+    match_port: int | None = None,
+) -> MockHttpsServer:
+    """Start a local TLS HTTPS mock server.
+
+    Parameters
+    ----------
+    bind_host, bind_port
+        Listen address. ``bind_port=0`` selects an ephemeral port.
+    rule_engine
+        First-match rule evaluator.
+    process_name
+        Default process name for ``engine.match`` when no provider is set.
+    process_name_provider
+        Optional ``(peer_host, peer_port) -> process_name``. TCP divert should
+        pass a provider that resolves the client peer via the conn table /
+        ``process_info`` APIs.
+    repo_root
+        Base directory for relative MOCK ``file`` paths (default: repo root).
+    match_port
+        Port passed to ``engine.match``. Defaults to ``bind_port`` when it is a
+        real non-zero port, otherwise ``443`` (logical HTTPS / divert dest).
+
+    Returns
+    -------
+    MockHttpsServer
+        Handle with ``.port`` and ``.stop()``.
+    """
+    ensure_ca()
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    logical_port = (
+        match_port
+        if match_port is not None
+        else (bind_port if bind_port not in (0,) else DEFAULT_MATCH_PORT)
+    )
+
+    listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen.bind((bind_host, bind_port))
+    listen.listen(128)
+    listen.settimeout(1.0)
+    actual_port = listen.getsockname()[1]
+    if match_port is None and bind_port != 0:
+        logical_port = actual_port
+
+    stop_event = threading.Event()
+    tls_ctx = _build_server_ssl_context()
+
+    def _serve() -> None:
+        while not stop_event.is_set():
+            try:
+                client, addr = listen.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if stop_event.is_set():
+                    break
+                continue
+            if stop_event.is_set():
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                break
+            try:
+                _handle_client(
+                    client,
+                    addr,
+                    tls_ctx=tls_ctx,
+                    rule_engine=rule_engine,
+                    process_name=process_name,
+                    process_name_provider=process_name_provider,
+                    repo_root=root,
+                    match_port=logical_port,
+                )
+            except Exception:  # noqa: BLE001 — keep accept loop alive
+                logger.exception("mock HTTPS client handler failed for %s", addr)
+                try:
+                    client.close()
+                except OSError:
+                    pass
+
+        try:
+            listen.close()
+        except OSError:
+            pass
+
+    thread = threading.Thread(
+        target=_serve,
+        name=f"proxyfier-mock-https-{actual_port}",
+        daemon=True,
+    )
+    thread.start()
+    return MockHttpsServer(
+        listen,
+        thread,
+        bind_host=bind_host,
+        port=actual_port,
+        stop_event=stop_event,
+    )
+
+
+def _build_server_ssl_context() -> ssl.SSLContext:
+    """TLS server context with SNI → per-host leaf via ``issue_leaf``."""
+    # Default chain for clients that omit SNI; replaced per-connection on SNI.
+    default_cert, default_key = issue_leaf("localhost")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(default_cert), str(default_key))
+
+    def _sni_callback(
+        sock: ssl.SSLSocket,
+        server_name: str | None,
+        _initial_ctx: ssl.SSLContext,
+    ) -> None:
+        host = (server_name or "localhost").strip().lower().rstrip(".")
+        if not host:
+            host = "localhost"
+        cert_path, key_path = issue_leaf(host)
+        new_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        new_ctx.load_cert_chain(str(cert_path), str(key_path))
+        sock.context = new_ctx
+
+    ctx.sni_callback = _sni_callback
+    return ctx
+
+
+def _handle_client(
+    client: socket.socket,
+    addr: tuple[str, int],
+    *,
+    tls_ctx: ssl.SSLContext,
+    rule_engine: RuleEngine,
+    process_name: str,
+    process_name_provider: ProcessNameProvider | None,
+    repo_root: Path,
+    match_port: int,
+) -> None:
+    tls: ssl.SSLSocket | None = None
+    try:
+        try:
+            tls = tls_ctx.wrap_socket(client, server_side=True)
+        except ssl.SSLError as exc:
+            logger.warning("TLS handshake closed for %s: %s", addr, exc)
+            return
+        request = _read_http_request(tls)
+        if request is None:
+            return
+        _method, path, headers, request_bytes = request
+        # Server-side SSLSocket.server_hostname is usually unset; Host header
+        # carries the name clients intended (matches SNI in normal browsers).
+        host = _sni_or_host_header(tls, headers) or "localhost"
+
+        if process_name_provider is not None:
+            proc = process_name_provider(addr)
+        else:
+            proc = process_name
+
+        rule = rule_engine.match(proc, host=host, port=match_port, path=path)
+        if rule is not None and rule.action in (Action.MOCK, Action.BLOCK):
+            response = _response_for_rule(rule, repo_root=repo_root)
+            _send_response(tls, response)
+        else:
+            upstream_port = _upstream_port(match_port)
+            _forward_to_upstream(tls, request_bytes, host, upstream_port)
+    finally:
+        if tls is not None:
+            try:
+                tls.close()
+            except OSError:
+                pass
+        else:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+def _sni_or_host_header(
+    tls: ssl.SSLSocket,
+    headers: dict[str, str],
+) -> str | None:
+    # Client-set server_hostname is not present on server sockets; the SNI
+    # callback already selected the leaf. Prefer Host header for rule host.
+    host_hdr = headers.get("host")
+    if host_hdr:
+        # Strip optional port
+        return host_hdr.split(":", 1)[0].strip().lower().rstrip(".")
+    sni = tls.server_hostname
+    if sni:
+        return sni.strip().lower().rstrip(".")
+    return None
+
+
+def _read_http_request(
+    conn: ssl.SSLSocket,
+) -> tuple[str, str, dict[str, str], bytes] | None:
+    """Read one HTTP/1.1 request; return (method, path, headers, raw_bytes) or None."""
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        try:
+            chunk = conn.recv(4096)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+        if len(buf) > 64 * 1024:
+            break
+    if b"\r\n\r\n" not in buf:
+        return None
+    header_end = buf.index(b"\r\n\r\n") + 4
+    try:
+        header_blob = bytes(buf[:header_end])
+        text = header_blob.decode("iso-8859-1")
+    except UnicodeDecodeError:
+        return None
+    lines = text.split("\r\n")
+    if not lines:
+        return None
+    parts = lines[0].split()
+    if len(parts) < 2:
+        return None
+    method, target = parts[0], parts[1]
+    path = target.split("?", 1)[0]
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line or ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    content_length = int(headers.get("content-length", "0") or "0")
+    body_start = header_end
+    while len(buf) - body_start < content_length:
+        try:
+            chunk = conn.recv(4096)
+        except OSError:
+            return None
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > 16 * 1024 * 1024:
+            break
+    return method, path, headers, bytes(buf)
+
+
+def _public_ipv4(host: str) -> str:
+    """Resolve *host* via TCP DNS, skipping the hosts file and UDP/53 forge.
+
+    ``run`` maps ruled names to 127.0.0.1. UDP/53 answers for those names are
+    fake. TCP/53 is passed through, so the real A record is used for DIRECT.
+    """
+    import struct
+
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii") for part in host.strip(".").split(".")
+    ) + b"\x00"
+    query = struct.pack("!HHHHHH", 0xBEEF, 0x0100, 1, 0, 0, 0) + labels + struct.pack("!HH", 1, 1)
+    last_error: Exception | None = None
+    for resolver in ("1.1.1.1", "8.8.8.8"):
+        try:
+            with socket.create_connection((resolver, 53), timeout=5) as sock:
+                sock.sendall(struct.pack("!H", len(query)) + query)
+                size = struct.unpack("!H", _read_exact(sock, 2))[0]
+                message = _read_exact(sock, size)
+            ip = _first_a_record(message)
+            if ip is not None:
+                return ip
+        except OSError as exc:
+            last_error = exc
+    raise OSError(f"no public A record for {host}") from last_error
+
+
+def _read_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("short DNS response")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _first_a_record(message: bytes) -> str | None:
+    import struct
+
+    if len(message) < 12:
+        return None
+    _qid, _flags, qdcount, ancount, _ns, _ar = struct.unpack("!HHHHHH", message[:12])
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(message, offset)
+        offset += 4
+    for _ in range(ancount):
+        offset = _skip_dns_name(message, offset)
+        rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", message[offset : offset + 10])
+        offset += 10
+        rdata = message[offset : offset + rdlen]
+        offset += rdlen
+        if rtype == 1 and rdlen == 4:
+            ip = ".".join(str(b) for b in rdata)
+            if not ip.startswith(("127.", "198.18.", "198.19.", "240.")):
+                return ip
+    return None
+
+
+def _skip_dns_name(message: bytes, offset: int) -> int:
+    while True:
+        if offset >= len(message):
+            raise OSError("truncated DNS name")
+        length = message[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + length
+
+
+def _upstream_port(match_port: int) -> int:
+    """HTTPS upstream port for DIRECT forwarding (logical dest, default 443)."""
+    if match_port in (0,):
+        return DEFAULT_MATCH_PORT
+    return match_port
+
+
+def _forward_to_upstream(
+    client: ssl.SSLSocket,
+    request_bytes: bytes,
+    host: str,
+    port: int,
+) -> None:
+    """TLS-connect to the real host and relay the HTTP request/response."""
+    upstream_raw: socket.socket | None = None
+    upstream: ssl.SSLSocket | None = None
+    try:
+        target = _public_ipv4(host)
+        upstream_raw = socket.create_connection((target, port), timeout=10)
+        ctx = ssl.create_default_context()
+        upstream = ctx.wrap_socket(upstream_raw, server_hostname=host)
+        upstream.sendall(request_bytes)
+        while True:
+            try:
+                chunk = upstream.recv(65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            client.sendall(chunk)
+    except OSError as exc:
+        logger.warning("DIRECT upstream %s:%s failed: %s", host, port, exc)
+        body = b"Upstream unreachable.\n"
+        _send_response(
+            client,
+            HttpResponse(502, "Bad Gateway", body, "text/plain; charset=utf-8"),
+        )
+    finally:
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+        elif upstream_raw is not None:
+            try:
+                upstream_raw.close()
+            except OSError:
+                pass
+
+
+def _response_for_rule(
+    rule: Rule,
+    *,
+    repo_root: Path,
+) -> HttpResponse:
+    if rule.action is Action.MOCK:
+        assert rule.mock is not None
+        mock_path = Path(rule.mock.file)
+        if not mock_path.is_absolute():
+            mock_path = repo_root / mock_path
+        if not mock_path.is_file():
+            logger.warning("MOCK asset missing for rule %r: %s", rule.name, mock_path)
+            body = f"Mock file not found: {rule.mock.file}\n".encode("utf-8")
+            return HttpResponse(404, "Not Found", body, "text/plain; charset=utf-8")
+        data = mock_path.read_bytes()
+        return HttpResponse(200, "OK", data, rule.mock.content_type)
+
+    if rule.action is Action.BLOCK:
+        body = b"Blocked by proxyfier rule.\n"
+        return HttpResponse(403, "Forbidden", body, "text/plain; charset=utf-8")
+
+    raise ValueError(f"unexpected action for local response: {rule.action!r}")
+
+
+def _send_response(conn: ssl.SSLSocket, response: HttpResponse) -> None:
+    headers = [
+        f"HTTP/1.1 {response.status} {response.reason}",
+        f"Content-Length: {len(response.body)}",
+        "Connection: close",
+    ]
+    if response.content_type:
+        headers.append(f"Content-Type: {response.content_type}")
+    head = ("\r\n".join(headers) + "\r\n\r\n").encode("iso-8859-1")
+    conn.sendall(head + response.body)

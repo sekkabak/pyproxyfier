@@ -1,0 +1,15 @@
+rules:
+  - name: offline-jquery
+    process: "*"
+    hosts: ["cdnjs.cloudflare.com"]
+    ports: [443]
+    path: "/ajax/libs/jquery/4.1.0/jquery.min.js"
+    action: MOCK
+    mock:
+      file: assets/jquery.min.js
+      content_type: application/javascript
+  - name: direct-other-cdnjs
+    process: "*"
+    hosts: ["cdnjs.cloudflare.com"]
+    ports: [443]
+    action: DIRECT
