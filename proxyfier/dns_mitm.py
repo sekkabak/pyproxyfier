@@ -247,6 +247,9 @@ class DnsMitm:
     def hosts(self) -> frozenset[str]:
         return self._hosts
 
+    def replace_hosts(self, hostnames: Iterable[str]) -> None:
+        self._hosts = frozenset(_normalize_hostname(h) for h in hostnames)
+
     def should_forge(self, hostname: str) -> bool:
         return _normalize_hostname(hostname) in self._hosts
 

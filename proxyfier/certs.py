@@ -1,13 +1,14 @@
 """Local CA and per-SNI leaf certificate management.
 
 Persist CA material under ``%LOCALAPPDATA%/python-proxyfier/``.
-``install_ca`` / ``uninstall_ca`` target Current User Trusted Root via Crypt32.
+``install_ca`` / ``uninstall_ca`` target Local Machine Trusted Root via Crypt32.
 Windows shows a Root trust confirmation dialog; ``install_ca`` auto-clicks Yes.
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import re
 import sys
@@ -187,10 +188,12 @@ def issue_leaf(hostname: str) -> tuple[Path, Path]:
             existing = x509.load_pem_x509_certificate(cert_path.read_bytes())
             now = _now()
             if existing.not_valid_before_utc <= now < existing.not_valid_after_utc:
-                sans = existing.extensions.get_extension_for_class(
+                san_ext = existing.extensions.get_extension_for_class(
                     x509.SubjectAlternativeName
-                ).value.get_values_for_type(x509.DNSName)
-                if host in sans and _leaf_has_crl(existing):
+                ).value
+                dns_names = san_ext.get_values_for_type(x509.DNSName)
+                ip_names = [str(ip) for ip in san_ext.get_values_for_type(x509.IPAddress)]
+                if (host in dns_names or host in ip_names) and _leaf_has_crl(existing):
                     return cert_path, key_path
         except Exception:
             pass  # regenerate
@@ -232,7 +235,7 @@ def issue_leaf(hostname: str) -> tuple[Path, Path]:
             critical=False,
         )
         .add_extension(
-            x509.SubjectAlternativeName([x509.DNSName(host)]),
+            x509.SubjectAlternativeName([_san_for_host(host)]),
             critical=False,
         )
         .add_extension(
@@ -262,6 +265,13 @@ def issue_leaf(hostname: str) -> tuple[Path, Path]:
     _write_pem(key_path, _serialize_key(leaf_key))
     _write_pem(cert_path, _serialize_cert(leaf_cert))
     return cert_path, key_path
+
+
+def _san_for_host(host: str) -> x509.GeneralName:
+    try:
+        return x509.IPAddress(ipaddress.ip_address(host))
+    except ValueError:
+        return x509.DNSName(host)
 
 
 def _leaf_has_crl(cert: x509.Certificate) -> bool:
@@ -388,12 +398,12 @@ def _crypt32():
 def _open_root_store():
     crypt32, ctypes, _w = _crypt32()
     CERT_STORE_PROV_SYSTEM = 10
-    CERT_SYSTEM_STORE_CURRENT_USER = 0x00010000
+    CERT_SYSTEM_STORE_LOCAL_MACHINE = 0x00020000
     store = crypt32.CertOpenStore(
         CERT_STORE_PROV_SYSTEM,
         0,
         None,
-        CERT_SYSTEM_STORE_CURRENT_USER,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE,
         "ROOT",
     )
     if not store:
@@ -468,7 +478,7 @@ def _click_cert_store_yes(*, timeout: float = 30.0) -> bool:
 
 
 def is_ca_installed() -> bool:
-    """True if the local CA appears in Current User Trusted Root store."""
+    """True if the local CA appears in Local Machine Trusted Root store."""
     if sys.platform != "win32":
         return False
     der = _ca_der()
@@ -486,16 +496,33 @@ def is_ca_installed() -> bool:
 
 
 def install_ca() -> None:
-    """Ensure CA exists and install into Current User Trusted Root.
+    """Ensure CA exists and install into Local Machine Trusted Root.
 
-    Uses Crypt32 ``CertAddEncodedCertificateToStore``. Current User store does
-    not require Administrator. Windows shows a trust dialog; this function
+    Uses Crypt32 ``CertAddEncodedCertificateToStore``. Local Machine store
+    requires Administrator. Windows shows a trust dialog; this function
     auto-clicks **Yes** on the ``Security Warning`` window.
     """
     if sys.platform != "win32":
         raise RuntimeError("install_ca is only supported on Windows")
 
     ensure_ca()
+    _trust_current_ca_file()
+
+
+def install_shared_ca(pem: bytes) -> Path:
+    """Trust a CA certificate downloaded from the Linux server. Does not mint a new CA."""
+    if sys.platform != "win32":
+        raise RuntimeError("install_shared_ca is only supported on Windows")
+    if b"BEGIN CERTIFICATE" not in pem:
+        raise RuntimeError("remote CA is not a PEM certificate")
+    get_data_dir().mkdir(parents=True, exist_ok=True)
+    cert_path, _key_path = get_ca_paths()
+    cert_path.write_bytes(pem if pem.endswith(b"\n") else pem + b"\n")
+    _trust_current_ca_file()
+    return cert_path
+
+
+def _trust_current_ca_file() -> None:
     if is_ca_installed():
         return
 
@@ -543,13 +570,13 @@ def install_ca() -> None:
     if not result["ok"] and not is_ca_installed():
         raise RuntimeError(f"install_ca failed (winerr={result['err']})")
     if not is_ca_installed():
-        raise RuntimeError("install_ca completed but CA is not in Current User Root")
+        raise RuntimeError("install_ca completed but CA is not in Local Machine Root")
 
 
 def uninstall_ca() -> None:
-    """Remove the local CA from Current User Trusted Root if present.
+    """Remove the local CA from Local Machine Trusted Root if present.
 
-    No-op if CA files or store entry are missing. Does not require Administrator.
+    No-op if CA files or store entry are missing. Requires Administrator.
     Windows may show a delete confirmation; this auto-clicks **Yes**.
     """
     if sys.platform != "win32":

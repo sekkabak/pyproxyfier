@@ -2,8 +2,8 @@
 
 Subcommands:
   run           Start DNS MITM + TCP divert + TLS MITM (requires elevation)
-  install-ca    Install local CA into Current User Trusted Root
-  uninstall-ca  Remove local CA from Current User Trusted Root
+  install-ca    Install local CA into Local Machine Trusted Root
+  uninstall-ca  Remove local CA from Local Machine Trusted Root
   doctor        Check elevation, WinDivert, CA, rules
 """
 
@@ -26,6 +26,8 @@ def _fail(message: str, *, code: int = 1) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     """Start the elevated divert/MITM service."""
+    if getattr(args, "server", None):
+        return _cmd_run_from_server(args)
     from proxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
     from proxyfier.rules import RuleEngine, RuleValidationError
     from proxyfier.tcp_divert import TcpDivert, ports_from_rules
@@ -191,7 +193,76 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str) -> int:
+def _download_server(server: str):
+    """Return ``(ca_path, rules_document)`` from the Linux HTTPS server."""
+    import ssl
+    from urllib.request import urlopen
+
+    import yaml
+
+    from proxyfier.certs import install_shared_ca
+
+    base = f"https://{server}"
+    insecure = ssl._create_unverified_context()
+    with urlopen(f"{base}/python-proxyfier/ca.crt", context=insecure, timeout=15) as resp:
+        ca_pem = resp.read()
+    ca_path = install_shared_ca(ca_pem)
+    trusted = ssl.create_default_context(cafile=str(ca_path))
+    with urlopen(f"{base}/python-proxyfier/rules.yaml", context=trusted, timeout=15) as resp:
+        text = resp.read().decode("utf-8")
+    doc = yaml.safe_load(text)
+    if not isinstance(doc, dict):
+        raise RuntimeError("remote rules.yaml is not a mapping")
+    doc["redirect_ip"] = server
+    return ca_path, doc
+
+
+def _cmd_run_from_server(args: argparse.Namespace) -> int:
+    """Trust the Linux CA, mirror its rules, and point those names at it."""
+    from proxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
+    from proxyfier.rules import RuleValidationError, load_rules, redirect_ip_from_data
+
+    if sys.platform != "win32":
+        return _fail("proxyfier run is only supported on Windows")
+    if not is_admin():
+        return _fail("proxyfier run requires Administrator elevation (WinDivert).")
+
+    server = str(args.server).strip()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        _ca_path, rules_doc = _download_server(server)
+        engine = load_rules(rules_doc, source=f"https://{server}/python-proxyfier/rules.yaml")
+        redirect_ip = redirect_ip_from_data(rules_doc)
+    except RuleValidationError as exc:
+        return _fail(f"Invalid remote rules: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        return _fail(f"Failed to download CA or rules from {server} ({exc})")
+    if not redirect_ip:
+        return _fail(f"Remote rules did not yield an address for {server}")
+
+    fake_map = FakeIpMap()
+    dns = DnsMitm.from_rule_engine(engine, fake_ip_map=fake_map)
+    return _cmd_run_redirect(args, Path(f"https://{server}/python-proxyfier/rules.yaml"), engine, dns, redirect_ip, server=server)
+
+
+def _refresh_mirror(server: str, dns, redirect_ip: str, hosts_fallback: bool) -> None:
+    from proxyfier.dns_mitm import hosts_from_rules
+    from proxyfier.rules import load_rules
+
+    _ca_path, rules_doc = _download_server(server)
+    engine = load_rules(rules_doc, source=f"https://{server}/python-proxyfier/rules.yaml")
+    hosts = hosts_from_rules(engine)
+    if hosts == dns.hosts:
+        return
+    dns.replace_hosts(hosts)
+    if hosts_fallback:
+        from proxyfier.hosts_fallback import apply_hosts_fallback
+
+        apply_hosts_fallback(dns.fake_ip_map, hosts, ip_override=redirect_ip)
+    logging.getLogger(__name__).info("mirrored rules now cover %s", ", ".join(sorted(hosts)) or "(no hosts)")
+
+
+def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, server: str | None = None) -> int:
     """Answer ruled names with another machine's address. That machine serves HTTPS."""
     hosts_fb_applied = False
     if args.hosts_fallback:
@@ -228,8 +299,19 @@ def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str) -> 
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, _sig)
     try:
+        ticks = 0
         while not stop:
             time.sleep(0.5)
+            if not server:
+                continue
+            ticks += 1
+            if ticks < 40:
+                continue
+            ticks = 0
+            try:
+                _refresh_mirror(server, dns, redirect_ip, args.hosts_fallback)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning("rules mirror refresh failed: %s", exc)
     finally:
         dns.stop()
         if hosts_fb_applied:
@@ -274,6 +356,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             repo_root=REPO_ROOT,
             match_port=443,
             process_name="*",
+            rules_path=rules_path,
         )
     except OSError as exc:
         getattr(crl_thread, "httpd").shutdown()
@@ -282,9 +365,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ca_cert, _ = get_ca_paths()
     print(
         f"proxyfier serve {args.bind}:{mock.port} (rules={rules_path}). "
-        f"Point Windows DNS for ruled names at {args.advertise}. "
-        f"Install {ca_cert} on each Windows client. CRL {crl_url}. "
-        "Press Ctrl+C to stop."
+        f"Windows: proxyfier.bat run --server {args.advertise}. "
+        f"Publishing https://{args.advertise}/python-proxyfier/ca.crt and rules.yaml. "
+        f"CRL {crl_url}. Press Ctrl+C to stop."
     )
     stop = False
 
@@ -331,7 +414,7 @@ def _validate_mock_assets(engine) -> list[str]:
 
 
 def cmd_install_ca(_args: argparse.Namespace) -> int:
-    """Install the local CA into Current User Trusted Root."""
+    """Install the local CA into Local Machine Trusted Root."""
     from proxyfier import certs
 
     try:
@@ -341,12 +424,12 @@ def cmd_install_ca(_args: argparse.Namespace) -> int:
         print(f"install-ca failed: {exc}", file=sys.stderr)
         return 1
     cert_path, _ = certs.get_ca_paths()
-    print(f"CA installed into Current User Trusted Root: {cert_path}")
+    print(f"CA installed into Local Machine Trusted Root: {cert_path}")
     return 0
 
 
 def cmd_uninstall_ca(_args: argparse.Namespace) -> int:
-    """Remove the local CA from Current User Trusted Root."""
+    """Remove the local CA from Local Machine Trusted Root."""
     from proxyfier import certs
 
     try:
@@ -354,7 +437,7 @@ def cmd_uninstall_ca(_args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 — surface to CLI
         print(f"uninstall-ca failed: {exc}", file=sys.stderr)
         return 1
-    print("CA removed from Current User Trusted Root (if it was present).")
+    print("CA removed from Local Machine Trusted Root (if it was present).")
     return 0
 
 
@@ -386,7 +469,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     if sys.platform == "win32":
         installed = certs.is_ca_installed()
-        print(f"CA in Current User Root: {'yes' if installed else 'no'}")
+        print(f"CA in Local Machine Root: {'yes' if installed else 'no'}")
         if ca_on_disk and not installed:
             print(
                 "Hint: run `python -m proxyfier install-ca` and click Yes on the "
@@ -394,7 +477,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
             ok = False
     else:
-        print("CA in Current User Root: n/a (non-Windows)")
+        print("CA in Local Machine Root: n/a (non-Windows)")
 
     rules_path = Path(args.rules)
     try:
@@ -457,6 +540,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to rules YAML (default: config/rules.yaml)",
     )
     p_run.add_argument(
+        "--server",
+        default=None,
+        help="Linux serve address. Download the CA and rules.yaml from it over HTTPS.",
+    )
+    p_run.add_argument(
         "--hosts-fallback",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -481,11 +569,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.set_defaults(func=cmd_serve)
 
-    p_install = sub.add_parser("install-ca", help="Install local CA into Current User Root")
+    p_install = sub.add_parser("install-ca", help="Install local CA into Local Machine Root")
     p_install.set_defaults(func=cmd_install_ca)
 
     p_uninstall = sub.add_parser(
-        "uninstall-ca", help="Remove local CA from Current User Root"
+        "uninstall-ca", help="Remove local CA from Local Machine Root"
     )
     p_uninstall.set_defaults(func=cmd_uninstall_ca)
 

@@ -51,25 +51,31 @@ Edit `config/rules.yaml`, then stop and restart `run`.
 
 Use this when a Linux machine on the LAN can bind TCP 443 and Windows cannot.
 
-On Linux, from this directory:
+On Linux, from the portable directory (the one that contains `app/`):
 
 ```bash
-python3 -m proxyfier serve --advertise 10.0.0.5 --rules config/rules.yaml
+cd /opt/pyproxyfier/app
+sudo python3 -m pip install cryptography PyYAML
+sudo python3 -m proxyfier serve --advertise 10.0.0.5 --rules config/rules.yaml
 ```
+
+`sudo` is required because the server binds port 443. Do not install `pydivert` on Linux.
 
 `--advertise` is that machine's LAN address. Copy the printed CA file to each Windows client and run `install-ca` there.
 
-On Windows, add the same address to `config/rules.yaml` and run as Administrator:
+`run.sh` on Linux prints both commands. Pass the LAN address:
 
-```yaml
-redirect_ip: 10.0.0.5
+```bash
+sh run.sh 10.0.0.5
 ```
 
-```powershell
-python -m proxyfier run --rules config\rules.yaml
+Windows does not need a copy of the rules or the CA. Administrator command prompt:
+
+```bat
+proxyfier.bat run --server 10.0.0.5
 ```
 
-Windows then answers those names with `10.0.0.5`. Clients open `https://name/` and talk to the Linux host on port 443. IIS keeps 443 on Windows. Process-specific rules are not applied on this path.
+That downloads `https://10.0.0.5/python-proxyfier/ca.crt`, trusts it, then keeps reading `https://10.0.0.5/python-proxyfier/rules.yaml`. Edit rules only on Linux. `listen_port` in the yaml is unused in this mode. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
 
 ## Cleanup
 

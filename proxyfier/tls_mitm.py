@@ -97,6 +97,7 @@ def start_mock_server(
     process_name_provider: ProcessNameProvider | None = None,
     repo_root: Path | str | None = None,
     match_port: int | None = None,
+    rules_path: Path | str | None = None,
 ) -> MockHttpsServer:
     """Start a local TLS HTTPS mock server.
 
@@ -142,6 +143,9 @@ def start_mock_server(
 
     stop_event = threading.Event()
     tls_ctx = _build_server_ssl_context()
+    published_rules = Path(rules_path) if rules_path is not None else None
+    engine_box: list[RuleEngine] = [rule_engine]
+    rules_mtime = published_rules.stat().st_mtime if published_rules and published_rules.is_file() else 0.0
 
     def _serve() -> None:
         while not stop_event.is_set():
@@ -160,11 +164,25 @@ def start_mock_server(
                     pass
                 break
             try:
+                nonlocal rules_mtime
+                if published_rules is not None and published_rules.is_file():
+                    mtime = published_rules.stat().st_mtime
+                    if mtime != rules_mtime:
+                        import yaml
+
+                        from proxyfier.rules import load_rules
+
+                        engine_box[0] = load_rules(
+                            yaml.safe_load(published_rules.read_text(encoding="utf-8")),
+                            source=str(published_rules),
+                        )
+                        rules_mtime = mtime
                 _handle_client(
                     client,
                     addr,
                     tls_ctx=tls_ctx,
-                    rule_engine=rule_engine,
+                    rule_engine=engine_box[0],
+                    rules_path=published_rules,
                     process_name=process_name,
                     process_name_provider=process_name_provider,
                     repo_root=root,
@@ -231,6 +249,7 @@ def _handle_client(
     process_name_provider: ProcessNameProvider | None,
     repo_root: Path,
     match_port: int,
+    rules_path: Path | None = None,
 ) -> None:
     tls: ssl.SSLSocket | None = None
     try:
@@ -242,10 +261,17 @@ def _handle_client(
         request = _read_http_request(tls)
         if request is None:
             return
-        _method, path, headers, request_bytes = request
+        method, path, headers, request_bytes = request
+        if method.upper() == "OPTIONS":
+            _send_response(tls, HttpResponse(204, "No Content", b""))
+            return
         # Server-side SSLSocket.server_hostname is usually unset; Host header
         # carries the name clients intended (matches SNI in normal browsers).
         host = _sni_or_host_header(tls, headers) or "localhost"
+        shared = _shared_response(path, rules_path=rules_path)
+        if shared is not None:
+            _send_response(tls, shared)
+            return
 
         if process_name_provider is not None:
             proc = process_name_provider(addr)
@@ -270,6 +296,22 @@ def _handle_client(
                 client.close()
             except OSError:
                 pass
+
+
+def _shared_response(path: str, *, rules_path: Path | None) -> HttpResponse | None:
+    """CA and rules published so Windows can mirror this host over HTTPS."""
+    if path == "/python-proxyfier/ca.crt":
+        from proxyfier.certs import get_ca_paths
+
+        cert_path, _key = get_ca_paths()
+        if not cert_path.is_file():
+            return HttpResponse(404, "Not Found", b"CA missing\n", "text/plain")
+        return HttpResponse(200, "OK", cert_path.read_bytes(), "application/x-pem-file")
+    if path == "/python-proxyfier/rules.yaml":
+        if rules_path is None or not rules_path.is_file():
+            return HttpResponse(404, "Not Found", b"rules missing\n", "text/plain")
+        return HttpResponse(200, "OK", rules_path.read_bytes(), "application/yaml")
+    return None
 
 
 def _sni_or_host_header(
@@ -434,6 +476,8 @@ def _forward_to_upstream(
         ctx = ssl.create_default_context()
         upstream = ctx.wrap_socket(upstream_raw, server_hostname=host)
         upstream.sendall(request_bytes)
+        pending = bytearray()
+        headers_done = False
         while True:
             try:
                 chunk = upstream.recv(65536)
@@ -441,7 +485,22 @@ def _forward_to_upstream(
                 break
             if not chunk:
                 break
-            client.sendall(chunk)
+            if headers_done:
+                client.sendall(chunk)
+                continue
+            pending.extend(chunk)
+            marker = pending.find(b"\r\n\r\n")
+            if marker < 0:
+                continue
+            head = bytes(pending[:marker])
+            if b"access-control-allow-origin:" not in head.lower():
+                head += b"\r\nAccess-Control-Allow-Origin: *"
+            client.sendall(head + b"\r\n\r\n")
+            rest = pending[marker + 4 :]
+            if rest:
+                client.sendall(rest)
+            headers_done = True
+            pending.clear()
     except OSError as exc:
         logger.warning("DIRECT upstream %s:%s failed: %s", host, port, exc)
         body = b"Upstream unreachable.\n"
@@ -491,6 +550,10 @@ def _send_response(conn: ssl.SSLSocket, response: HttpResponse) -> None:
         f"HTTP/1.1 {response.status} {response.reason}",
         f"Content-Length: {len(response.body)}",
         "Connection: close",
+        "Access-Control-Allow-Origin: *",
+        "Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers: *",
+        "Access-Control-Max-Age: 86400",
     ]
     if response.content_type:
         headers.append(f"Content-Type: {response.content_type}")
