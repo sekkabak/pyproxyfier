@@ -42,7 +42,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     rules_path = Path(args.rules)
     try:
-        engine = RuleEngine.from_yaml_file(rules_path)
+        import yaml
+
+        from proxyfier.rules import listen_port_from_data, load_rules, redirect_ip_from_data
+
+        if not rules_path.is_file():
+            return _fail(f"Rules file not found: {rules_path}")
+        with rules_path.open(encoding="utf-8") as fh:
+            rules_doc = yaml.safe_load(fh)
+        engine = load_rules(rules_doc, source=str(rules_path))
+        configured_port = listen_port_from_data(rules_doc, source=str(rules_path))
+        redirect_ip = redirect_ip_from_data(rules_doc, source=str(rules_path))
     except FileNotFoundError:
         return _fail(f"Rules file not found: {rules_path}")
     except RuleValidationError as exc:
@@ -58,14 +68,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     for hostname in dns.hosts:
         fake_map.allocate(hostname)
 
+    if redirect_ip:
+        return _cmd_run_redirect(args, rules_path, engine, dns, redirect_ip)
+
     hosts_fb_applied = False
     if args.hosts_fallback:
         from proxyfier.hosts_fallback import apply_hosts_fallback, remove_hosts_fallback
 
         try:
-            rows = apply_hosts_fallback(
-                fake_map, dns.hosts, ip_override="127.0.0.1"
-            )
+            rows = apply_hosts_fallback(fake_map, dns.hosts)
             hosts_fb_applied = True
             for host, ip in rows:
                 logging.getLogger(__name__).info(
@@ -87,17 +98,39 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         crl_thread = start_crl_http_server()
     except OSError as exc:
-        return _fail(f"Failed to start CRL server on 127.0.0.1:9080 ({exc})")
+        return _fail(f"Failed to start CRL server on 127.0.0.1:9081 ({exc})")
 
-    listen_port = 443 if args.hosts_fallback else 0
-    mock = start_mock_server(
-        "127.0.0.1",
-        listen_port,
-        engine,
-        repo_root=REPO_ROOT,
-        match_port=443,
-        process_name_provider=tcp.resolve_process_name,
-    )
+    # Listen on 9080. Ruled names use a fake IP, so IIS can keep TCP 443.
+    if configured_port is None:
+        listen_port = 9080 if args.hosts_fallback else 0
+    else:
+        listen_port = configured_port
+    route_added = False
+    if args.hosts_fallback and dns.hosts:
+        from proxyfier.fake_route import add_fake_route
+
+        try:
+            add_fake_route()
+            route_added = True
+        except OSError as exc:
+            getattr(crl_thread, "httpd").shutdown()
+            return _fail(f"Failed to add route for fake addresses ({exc})")
+    try:
+        mock = start_mock_server(
+            "127.0.0.1",
+            listen_port,
+            engine,
+            repo_root=REPO_ROOT,
+            match_port=443,
+            process_name_provider=tcp.resolve_process_name,
+        )
+    except OSError as exc:
+        getattr(crl_thread, "httpd").shutdown()
+        if route_added:
+            from proxyfier.fake_route import remove_fake_route
+
+            remove_fake_route()
+        return _fail(f"Failed to listen on 127.0.0.1:{listen_port} ({exc})")
     tcp.mitm_port = mock.port
 
     try:
@@ -106,6 +139,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         mock.stop()
         getattr(crl_thread, "httpd").shutdown()
+        if route_added:
+            from proxyfier.fake_route import remove_fake_route
+
+            remove_fake_route()
         if hosts_fb_applied:
             from proxyfier.hosts_fallback import remove_hosts_fallback
 
@@ -138,6 +175,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         dns.stop()
         mock.stop()
         getattr(crl_thread, "httpd").shutdown()
+        if route_added:
+            from proxyfier.fake_route import remove_fake_route
+
+            remove_fake_route()
         if hosts_fb_applied:
             from proxyfier.hosts_fallback import remove_hosts_fallback
 
@@ -147,6 +188,117 @@ def cmd_run(args: argparse.Namespace) -> int:
                 logging.getLogger(__name__).warning(
                     "Could not restore hosts file: %s", exc
                 )
+    return 0
+
+
+def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str) -> int:
+    """Answer ruled names with another machine's address. That machine serves HTTPS."""
+    hosts_fb_applied = False
+    if args.hosts_fallback:
+        from proxyfier.hosts_fallback import apply_hosts_fallback
+
+        try:
+            rows = apply_hosts_fallback(dns.fake_ip_map, dns.hosts, ip_override=redirect_ip)
+            hosts_fb_applied = True
+            for host, ip in rows:
+                logging.getLogger(__name__).info("hosts fallback: %s -> %s", host, ip)
+        except OSError as exc:
+            return _fail(f"Failed to update hosts file for ruled names ({exc})")
+    dns.answer_ip = redirect_ip
+    try:
+        dns.start()
+    except Exception as exc:  # noqa: BLE001
+        if hosts_fb_applied:
+            from proxyfier.hosts_fallback import remove_hosts_fallback
+
+            remove_hosts_fallback()
+        return _fail(f"Failed to start DNS redirect: {exc}")
+
+    print(
+        f"proxyfier DNS redirect (rules={rules_path}, {redirect_ip}:443). "
+        "Press Ctrl+C to stop."
+    )
+    stop = False
+
+    def _sig(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _sig)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _sig)
+    try:
+        while not stop:
+            time.sleep(0.5)
+    finally:
+        dns.stop()
+        if hosts_fb_applied:
+            from proxyfier.hosts_fallback import remove_hosts_fallback
+
+            try:
+                remove_hosts_fallback()
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Could not restore hosts file: %s", exc)
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Serve MOCK/BLOCK/DIRECT HTTPS. Intended for a Linux host that can bind 443."""
+    import yaml
+
+    from proxyfier.certs import configure_crl, get_ca_paths, start_crl_http_server
+    from proxyfier.rules import RuleValidationError, load_rules
+    from proxyfier.tls_mitm import start_mock_server
+
+    rules_path = Path(args.rules)
+    try:
+        if not rules_path.is_file():
+            return _fail(f"Rules file not found: {rules_path}")
+        with rules_path.open(encoding="utf-8") as fh:
+            rules_doc = yaml.safe_load(fh)
+        engine = load_rules(rules_doc, source=str(rules_path))
+    except RuleValidationError as exc:
+        return _fail(f"Invalid rules YAML: {exc}")
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    crl_url = configure_crl(advertise_host=args.advertise, bind_host=args.bind)
+    try:
+        crl_thread = start_crl_http_server()
+    except OSError as exc:
+        return _fail(f"Failed to start CRL server ({exc})")
+    try:
+        mock = start_mock_server(
+            args.bind,
+            args.port,
+            engine,
+            repo_root=REPO_ROOT,
+            match_port=443,
+            process_name="*",
+        )
+    except OSError as exc:
+        getattr(crl_thread, "httpd").shutdown()
+        return _fail(f"Failed to listen on {args.bind}:{args.port} ({exc})")
+
+    ca_cert, _ = get_ca_paths()
+    print(
+        f"proxyfier serve {args.bind}:{mock.port} (rules={rules_path}). "
+        f"Point Windows DNS for ruled names at {args.advertise}. "
+        f"Install {ca_cert} on each Windows client. CRL {crl_url}. "
+        "Press Ctrl+C to stop."
+    )
+    stop = False
+
+    def _sig(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _sig)
+    try:
+        while not stop:
+            time.sleep(0.5)
+    finally:
+        mock.stop()
+        getattr(crl_thread, "httpd").shutdown()
     return 0
 
 
@@ -259,13 +411,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Rules: invalid — {exc}")
         ok = False
 
-    jquery = REPO_ROOT / "assets" / "jquery.min.js"
-    print(
-        f"jQuery asset: {'ok' if jquery.is_file() else 'missing'} ({jquery})"
-    )
-    if not jquery.is_file():
-        ok = False
-
     if sys.platform == "win32":
         doh_active = _windows_doh_may_bypass_udp_dns()
         if doh_active:
@@ -321,6 +466,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_run.set_defaults(func=cmd_run)
+
+    p_serve = sub.add_parser(
+        "serve",
+        help="Serve HTTPS for the rules file (Linux host with a free port 443)",
+    )
+    p_serve.add_argument("--rules", default="config/rules.yaml")
+    p_serve.add_argument("--bind", default="0.0.0.0", help="Listen address (default 0.0.0.0)")
+    p_serve.add_argument("--port", type=int, default=443, help="Listen port (default 443)")
+    p_serve.add_argument(
+        "--advertise",
+        required=True,
+        help="LAN address Windows clients use to reach this host (written into the CRL URL)",
+    )
+    p_serve.set_defaults(func=cmd_serve)
 
     p_install = sub.add_parser("install-ca", help="Install local CA into Current User Root")
     p_install.set_defaults(func=cmd_install_ca)

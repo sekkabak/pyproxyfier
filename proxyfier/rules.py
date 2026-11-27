@@ -7,6 +7,7 @@ action (MOCK | BLOCK | DIRECT), and optional mock {file, content_type}.
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -91,6 +92,42 @@ class RuleEngine:
             if path is None or path != rule.path:
                 return False
         return True
+
+
+def listen_port_from_data(data: Any, *, source: str | None = None) -> int | None:
+    """Return ``listen_port`` from a rules document, or None when omitted."""
+    where = f" in {source}" if source else ""
+    if not isinstance(data, Mapping):
+        return None
+    if "listen_port" not in data or data.get("listen_port") is None:
+        return None
+    raw = data.get("listen_port")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise RuleValidationError(f"'listen_port' must be an integer{where}")
+    if raw < 1 or raw > 65535:
+        raise RuleValidationError(f"'listen_port' out of range (1-65535): {raw}{where}")
+    if raw == 9081:
+        raise RuleValidationError(
+            f"'listen_port' 9081 is reserved for the local CRL server{where}"
+        )
+    return raw
+
+
+def redirect_ip_from_data(data: Any, *, source: str | None = None) -> str | None:
+    """Return ``redirect_ip`` when Windows should send ruled names to another host."""
+    where = f" in {source}" if source else ""
+    if not isinstance(data, Mapping):
+        return None
+    if "redirect_ip" not in data or data.get("redirect_ip") is None:
+        return None
+    raw = data.get("redirect_ip")
+    if not isinstance(raw, str) or not raw.strip():
+        raise RuleValidationError(f"'redirect_ip' must be an IPv4 address{where}")
+    try:
+        ip = ipaddress.IPv4Address(raw.strip())
+    except ValueError as exc:
+        raise RuleValidationError(f"'redirect_ip' must be an IPv4 address{where}") from exc
+    return str(ip)
 
 
 def load_rules(data: Any, *, source: str | None = None) -> RuleEngine:

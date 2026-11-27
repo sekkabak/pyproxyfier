@@ -1,15 +1,24 @@
-rules:
-  - name: offline-jquery
-    process: "*"
-    hosts: ["cdnjs.cloudflare.com"]
-    ports: [443]
-    path: "/ajax/libs/jquery/4.1.0/jquery.min.js"
-    action: MOCK
-    mock:
-      file: assets/jquery.min.js
-      content_type: application/javascript
-  - name: direct-other-cdnjs
-    process: "*"
-    hosts: ["cdnjs.cloudflare.com"]
-    ports: [443]
-    action: DIRECT
+# Local HTTPS listen port when this Windows host serves the files itself.
+listen_port: 9080
+
+# Set this instead of serving locally when a Linux host owns TCP 443.
+# redirect_ip: 10.0.0.5
+
+# Add your own rules. Nothing is mocked until you list it.
+# Example:
+# rules:
+#   - name: local-file
+#     process: "*"
+#     hosts: ["cdn.example.com"]
+#     ports: [443]
+#     path: "/lib/app.js"
+#     action: MOCK
+#     mock:
+#       file: assets/app.js
+#       content_type: application/javascript
+#   - name: other-paths
+#     process: "*"
+#     hosts: ["cdn.example.com"]
+#     ports: [443]
+#     action: DIRECT
+rules: []

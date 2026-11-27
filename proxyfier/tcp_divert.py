@@ -25,16 +25,15 @@ _MITM_HOST = "127.0.0.1"
 
 
 def build_tcp_filter(*, mitm_host: str = _MITM_HOST, mitm_port: int) -> str:
-    """WinDivert filter for fake-IP outbound TCP and MITM return traffic."""
-    host = mitm_host
+    """WinDivert filter for outbound TCP toward fake IPs.
+
+    The local HTTPS socket is a normal connection to ``mitm_host:mitm_port``.
+    Capturing those packets would steal them from the listener.
+    """
+    del mitm_host, mitm_port
     first = ipaddress.IPv4Address(int(FAKE_IP_NETWORK.network_address) + 1)
     last = ipaddress.IPv4Address(int(FAKE_IP_NETWORK.broadcast_address) - 1)
-    return (
-        f"(outbound and tcp and ip.DstAddr >= {first} "
-        f"and ip.DstAddr <= {last}) "
-        f"or (outbound and tcp and ip.SrcAddr == {host} and tcp.SrcPort == {mitm_port}) "
-        f"or (inbound and tcp and ip.SrcAddr == {host} and tcp.SrcPort == {mitm_port})"
-    )
+    return f"outbound and tcp and ip.DstAddr >= {first} and ip.DstAddr <= {last}"
 
 
 # Default template (port filled in at :meth:`TcpDivert.start`).
@@ -157,6 +156,10 @@ class TcpDivert:
             ) from exc
 
         self._divert = divert
+        from proxyfier.splice import TcpSplice
+
+        self._splice = TcpSplice(mitm_host=self.mitm_host, mitm_port=self.mitm_port)
+        self._splice.bind_divert(divert)
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._capture_loop,
@@ -270,6 +273,16 @@ class TcpDivert:
                 if packet is None or packet.tcp is None:
                     continue
 
+                if (
+                    packet.is_outbound
+                    and is_managed_fake_ip(packet.dst_addr, self.fake_ip_map)
+                    and packet.dst_port in self.ruled_ports
+                ):
+                    splice = getattr(self, "_splice", None)
+                    if splice is not None:
+                        splice.feed(packet)
+                        continue
+
                 is_outbound = packet.is_outbound
                 should_mod, n_src, n_sport, n_dst, n_dport = self.handle_packet_decision(
                     is_outbound=is_outbound,
@@ -294,8 +307,9 @@ class TcpDivert:
                 packet.dst_port = n_dport
                 if redirect_to_local:
                     # WinDivert only delivers a rewritten packet to a local
-                    # listener when it is reinjected as inbound.
+                    # listener when it is reinjected as inbound loopback.
                     packet.is_outbound = False
+                    packet.loopback = True
                 try:
                     divert.send(packet, recalculate_checksum=True)
                 except Exception:  # noqa: BLE001

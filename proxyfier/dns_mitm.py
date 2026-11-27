@@ -229,6 +229,7 @@ class DnsMitm:
             else:
                 host_set |= {_normalize_hostname(h) for h in hosts}
         self._hosts = frozenset(host_set)
+        self.answer_ip: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._divert = None
@@ -270,9 +271,12 @@ class DnsMitm:
             return build_dns_response(query_bytes, empty=True)
 
         if qtype == _QTYPE_A:
-            fake_ip = self.fake_ip_map.allocate(qname)
-            logger.info("Forged DNS A %s -> %s", qname, fake_ip)
-            return build_dns_response(query_bytes, fake_ip)
+            if self.answer_ip:
+                ip = self.answer_ip
+            else:
+                ip = self.fake_ip_map.allocate(qname)
+            logger.info("Forged DNS A %s -> %s", qname, ip)
+            return build_dns_response(query_bytes, ip)
 
         # Other QTYPEs for ruled hosts: empty answer rather than leaking.
         return build_dns_response(query_bytes, empty=True)

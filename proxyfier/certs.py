@@ -28,8 +28,24 @@ CA_CERT_FILENAME = "ca.crt"
 CA_KEY_FILENAME = "ca.key"
 LEAVES_DIRNAME = "leaves"
 CA_CRL_FILENAME = "ca.crl"
-CRL_HTTP_PORT = 9080
+CRL_HTTP_PORT = 9081
 CRL_URL = f"http://127.0.0.1:{CRL_HTTP_PORT}/ca.crl"
+_CRL_BIND = ("127.0.0.1", CRL_HTTP_PORT)
+
+
+def configure_crl(*, advertise_host: str, bind_host: str = "0.0.0.0", port: int = CRL_HTTP_PORT) -> str:
+    """Point leaf certificates at a CRL Windows clients can fetch.
+
+    ``advertise_host`` is the address written into certificates. ``bind_host``
+    is where this process listens.
+    """
+    global CRL_URL, _CRL_BIND
+    host = advertise_host.strip()
+    if not host:
+        raise ValueError("advertise_host must be non-empty")
+    CRL_URL = f"http://{host}:{port}/ca.crl"
+    _CRL_BIND = (bind_host, port)
+    return CRL_URL
 
 # Validity windows
 CA_VALIDITY_DAYS = 3650
@@ -250,10 +266,14 @@ def issue_leaf(hostname: str) -> tuple[Path, Path]:
 
 def _leaf_has_crl(cert: x509.Certificate) -> bool:
     try:
-        cert.extensions.get_extension_for_class(x509.CRLDistributionPoints)
+        ext = cert.extensions.get_extension_for_class(x509.CRLDistributionPoints)
     except x509.ExtensionNotFound:
         return False
-    return True
+    for point in ext.value:
+        for name in point.full_name or []:
+            if isinstance(name, x509.UniformResourceIdentifier) and name.value == CRL_URL:
+                return True
+    return False
 
 
 def crl_path() -> Path:
@@ -298,7 +318,7 @@ def start_crl_http_server() -> threading.Thread:
         def log_message(self, fmt: str, *args: object) -> None:
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", CRL_HTTP_PORT), Handler)
+    server = ThreadingHTTPServer(_CRL_BIND, Handler)
     thread = threading.Thread(target=server.serve_forever, name="crl-http", daemon=True)
     thread.start()
     setattr(thread, "httpd", server)
