@@ -1,6 +1,6 @@
 """Local CA and per-SNI leaf certificate management.
 
-Persist CA material under ``%LOCALAPPDATA%/python-proxyfier/``.
+Persist CA material in the ``certs`` directory next to this package.
 ``install_ca`` / ``uninstall_ca`` target Local Machine Trusted Root via Crypt32.
 Windows shows a Root trust confirmation dialog; ``install_ca`` auto-clicks Yes.
 """
@@ -11,6 +11,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -22,9 +23,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-APP_DIR_NAME = "python-proxyfier"
-CA_COMMON_NAME = "python-proxyfier Local CA"
-CA_ORG = "python-proxyfier"
+APP_DIR_NAME = "pyproxyfier"
+CA_COMMON_NAME = "pyproxyfier Local CA"
+CA_ORG = "pyproxyfier"
 CA_CERT_FILENAME = "ca.crt"
 CA_KEY_FILENAME = "ca.key"
 LEAVES_DIRNAME = "leaves"
@@ -54,10 +55,36 @@ LEAF_VALIDITY_DAYS = 825  # ~27 months, under common browser limits
 
 
 def get_data_dir() -> Path:
-    """Return ``%LOCALAPPDATA%/python-proxyfier`` (created on demand by callers)."""
+    """Return the ``certs`` directory inside the application folder.
+
+    ``PROXYFIER_DATA`` overrides that location. An existing CA under
+    ``%LOCALAPPDATA%/pyproxyfier`` is copied once so the same CA is kept.
+    """
+    override = os.environ.get("PROXYFIER_DATA")
+    if override:
+        return Path(override)
+    path = Path(__file__).resolve().parents[1] / "certs"
+    _migrate_legacy_data(path)
+    return path
+
+
+def _migrate_legacy_data(path: Path) -> None:
+    if (path / CA_CERT_FILENAME).is_file():
+        return
     env = os.environ.get("LOCALAPPDATA")
     local = Path(env) if env else Path.home() / "AppData" / "Local"
-    return local / APP_DIR_NAME
+    legacy = local / "python-proxyfier"
+    if not (legacy / CA_CERT_FILENAME).is_file():
+        return
+    path.mkdir(parents=True, exist_ok=True)
+    for item in legacy.iterdir():
+        dest = path / item.name
+        if dest.exists():
+            continue
+        if item.is_file():
+            shutil.copyfile(item, dest)
+        elif item.is_dir():
+            shutil.copytree(item, dest)
 
 
 def get_ca_paths() -> tuple[Path, Path]:

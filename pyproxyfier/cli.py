@@ -1,4 +1,4 @@
-"""CLI for python-proxyfier.
+"""CLI for pyproxyfier.
 
 Subcommands:
   run           Start DNS MITM + TCP divert + TLS MITM (requires elevation)
@@ -28,17 +28,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     """Start the elevated divert/MITM service."""
     if getattr(args, "server", None):
         return _cmd_run_from_server(args)
-    from proxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
-    from proxyfier.rules import RuleEngine, RuleValidationError
-    from proxyfier.tcp_divert import TcpDivert, ports_from_rules
-    from proxyfier.tls_mitm import start_mock_server
+    from pyproxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
+    from pyproxyfier.rules import RuleEngine, RuleValidationError
+    from pyproxyfier.tcp_divert import TcpDivert, ports_from_rules
+    from pyproxyfier.tls_mitm import start_mock_server
 
     if sys.platform != "win32":
-        return _fail("proxyfier run is only supported on Windows")
+        return _fail("pyproxyfier run is only supported on Windows")
 
     if not is_admin():
         return _fail(
-            "proxyfier run requires Administrator elevation (WinDivert).",
+            "pyproxyfier run requires Administrator elevation (WinDivert).",
             code=1,
         )
 
@@ -46,7 +46,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         import yaml
 
-        from proxyfier.rules import listen_port_from_data, load_rules, redirect_ip_from_data
+        from pyproxyfier.rules import listen_port_from_data, load_rules, redirect_ip_from_data
 
         if not rules_path.is_file():
             return _fail(f"Rules file not found: {rules_path}")
@@ -75,7 +75,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     hosts_fb_applied = False
     if args.hosts_fallback:
-        from proxyfier.hosts_fallback import apply_hosts_fallback, remove_hosts_fallback
+        from pyproxyfier.hosts_fallback import apply_hosts_fallback, remove_hosts_fallback
 
         try:
             rows = apply_hosts_fallback(fake_map, dns.hosts)
@@ -95,7 +95,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         mitm_port=0,
         ruled_ports=ports_from_rules(engine),
     )
-    from proxyfier.certs import start_crl_http_server
+    from pyproxyfier.certs import start_crl_http_server
 
     try:
         crl_thread = start_crl_http_server()
@@ -109,7 +109,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         listen_port = configured_port
     route_added = False
     if args.hosts_fallback and dns.hosts:
-        from proxyfier.fake_route import add_fake_route
+        from pyproxyfier.fake_route import add_fake_route
 
         try:
             add_fake_route()
@@ -129,7 +129,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     except OSError as exc:
         getattr(crl_thread, "httpd").shutdown()
         if route_added:
-            from proxyfier.fake_route import remove_fake_route
+            from pyproxyfier.fake_route import remove_fake_route
 
             remove_fake_route()
         return _fail(f"Failed to listen on 127.0.0.1:{listen_port} ({exc})")
@@ -142,11 +142,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         mock.stop()
         getattr(crl_thread, "httpd").shutdown()
         if route_added:
-            from proxyfier.fake_route import remove_fake_route
+            from pyproxyfier.fake_route import remove_fake_route
 
             remove_fake_route()
         if hosts_fb_applied:
-            from proxyfier.hosts_fallback import remove_hosts_fallback
+            from pyproxyfier.hosts_fallback import remove_hosts_fallback
 
             try:
                 remove_hosts_fallback()
@@ -155,7 +155,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _fail(f"Failed to start WinDivert loops: {exc}")
 
     print(
-        f"proxyfier running (rules={rules_path}, MITM 127.0.0.1:{mock.port}). "
+        f"pyproxyfier running (rules={rules_path}, MITM 127.0.0.1:{mock.port}). "
         "Press Ctrl+C to stop."
     )
 
@@ -178,11 +178,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         mock.stop()
         getattr(crl_thread, "httpd").shutdown()
         if route_added:
-            from proxyfier.fake_route import remove_fake_route
+            from pyproxyfier.fake_route import remove_fake_route
 
             remove_fake_route()
         if hosts_fb_applied:
-            from proxyfier.hosts_fallback import remove_hosts_fallback
+            from pyproxyfier.hosts_fallback import remove_hosts_fallback
 
             try:
                 remove_hosts_fallback()
@@ -200,15 +200,15 @@ def _download_server(server: str):
 
     import yaml
 
-    from proxyfier.certs import install_shared_ca
+    from pyproxyfier.certs import install_shared_ca
 
     base = f"https://{server}"
     insecure = ssl._create_unverified_context()
-    with urlopen(f"{base}/python-proxyfier/ca.crt", context=insecure, timeout=15) as resp:
+    with urlopen(f"{base}/pyproxyfier/ca.crt", context=insecure, timeout=15) as resp:
         ca_pem = resp.read()
     ca_path = install_shared_ca(ca_pem)
     trusted = ssl.create_default_context(cafile=str(ca_path))
-    with urlopen(f"{base}/python-proxyfier/rules.yaml", context=trusted, timeout=15) as resp:
+    with urlopen(f"{base}/pyproxyfier/rules.yaml", context=trusted, timeout=15) as resp:
         text = resp.read().decode("utf-8")
     doc = yaml.safe_load(text)
     if not isinstance(doc, dict):
@@ -219,19 +219,19 @@ def _download_server(server: str):
 
 def _cmd_run_from_server(args: argparse.Namespace) -> int:
     """Trust the Linux CA, mirror its rules, and point those names at it."""
-    from proxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
-    from proxyfier.rules import RuleValidationError, load_rules, redirect_ip_from_data
+    from pyproxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
+    from pyproxyfier.rules import RuleValidationError, load_rules, redirect_ip_from_data
 
     if sys.platform != "win32":
-        return _fail("proxyfier run is only supported on Windows")
+        return _fail("pyproxyfier run is only supported on Windows")
     if not is_admin():
-        return _fail("proxyfier run requires Administrator elevation (WinDivert).")
+        return _fail("pyproxyfier run requires Administrator elevation (WinDivert).")
 
     server = str(args.server).strip()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
         _ca_path, rules_doc = _download_server(server)
-        engine = load_rules(rules_doc, source=f"https://{server}/python-proxyfier/rules.yaml")
+        engine = load_rules(rules_doc, source=f"https://{server}/pyproxyfier/rules.yaml")
         redirect_ip = redirect_ip_from_data(rules_doc)
     except RuleValidationError as exc:
         return _fail(f"Invalid remote rules: {exc}")
@@ -242,21 +242,21 @@ def _cmd_run_from_server(args: argparse.Namespace) -> int:
 
     fake_map = FakeIpMap()
     dns = DnsMitm.from_rule_engine(engine, fake_ip_map=fake_map)
-    return _cmd_run_redirect(args, Path(f"https://{server}/python-proxyfier/rules.yaml"), engine, dns, redirect_ip, server=server)
+    return _cmd_run_redirect(args, Path(f"https://{server}/pyproxyfier/rules.yaml"), engine, dns, redirect_ip, server=server)
 
 
 def _refresh_mirror(server: str, dns, redirect_ip: str, hosts_fallback: bool) -> None:
-    from proxyfier.dns_mitm import hosts_from_rules
-    from proxyfier.rules import load_rules
+    from pyproxyfier.dns_mitm import hosts_from_rules
+    from pyproxyfier.rules import load_rules
 
     _ca_path, rules_doc = _download_server(server)
-    engine = load_rules(rules_doc, source=f"https://{server}/python-proxyfier/rules.yaml")
+    engine = load_rules(rules_doc, source=f"https://{server}/pyproxyfier/rules.yaml")
     hosts = hosts_from_rules(engine)
     if hosts == dns.hosts:
         return
     dns.replace_hosts(hosts)
     if hosts_fallback:
-        from proxyfier.hosts_fallback import apply_hosts_fallback
+        from pyproxyfier.hosts_fallback import apply_hosts_fallback
 
         apply_hosts_fallback(dns.fake_ip_map, hosts, ip_override=redirect_ip)
     logging.getLogger(__name__).info("mirrored rules now cover %s", ", ".join(sorted(hosts)) or "(no hosts)")
@@ -266,7 +266,7 @@ def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, ser
     """Answer ruled names with another machine's address. That machine serves HTTPS."""
     hosts_fb_applied = False
     if args.hosts_fallback:
-        from proxyfier.hosts_fallback import apply_hosts_fallback
+        from pyproxyfier.hosts_fallback import apply_hosts_fallback
 
         try:
             rows = apply_hosts_fallback(dns.fake_ip_map, dns.hosts, ip_override=redirect_ip)
@@ -280,13 +280,13 @@ def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, ser
         dns.start()
     except Exception as exc:  # noqa: BLE001
         if hosts_fb_applied:
-            from proxyfier.hosts_fallback import remove_hosts_fallback
+            from pyproxyfier.hosts_fallback import remove_hosts_fallback
 
             remove_hosts_fallback()
         return _fail(f"Failed to start DNS redirect: {exc}")
 
     print(
-        f"proxyfier DNS redirect (rules={rules_path}, {redirect_ip}:443). "
+        f"pyproxyfier DNS redirect (rules={rules_path}, {redirect_ip}:443). "
         "Press Ctrl+C to stop."
     )
     stop = False
@@ -315,7 +315,7 @@ def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, ser
     finally:
         dns.stop()
         if hosts_fb_applied:
-            from proxyfier.hosts_fallback import remove_hosts_fallback
+            from pyproxyfier.hosts_fallback import remove_hosts_fallback
 
             try:
                 remove_hosts_fallback()
@@ -328,9 +328,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     """Serve MOCK/BLOCK/DIRECT HTTPS. Intended for a Linux host that can bind 443."""
     import yaml
 
-    from proxyfier.certs import configure_crl, get_ca_paths, start_crl_http_server
-    from proxyfier.rules import RuleValidationError, load_rules
-    from proxyfier.tls_mitm import start_mock_server
+    from pyproxyfier.certs import configure_crl, get_ca_paths, start_crl_http_server
+    from pyproxyfier.rules import RuleValidationError, load_rules
+    from pyproxyfier.tls_mitm import start_mock_server
 
     rules_path = Path(args.rules)
     try:
@@ -364,9 +364,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     ca_cert, _ = get_ca_paths()
     print(
-        f"proxyfier serve {args.bind}:{mock.port} (rules={rules_path}). "
-        f"Windows: proxyfier.bat run --server {args.advertise}. "
-        f"Publishing https://{args.advertise}/python-proxyfier/ca.crt and rules.yaml. "
+        f"pyproxyfier serve {args.bind}:{mock.port} (rules={rules_path}). "
+        f"Windows: pyproxyfier.bat run --server {args.advertise}. "
+        f"Publishing https://{args.advertise}/pyproxyfier/ca.crt and rules.yaml. "
         f"CRL {crl_url}. Press Ctrl+C to stop."
     )
     stop = False
@@ -401,7 +401,7 @@ def _check_pydivert() -> tuple[bool, str]:
 
 def _validate_mock_assets(engine) -> list[str]:
     issues: list[str] = []
-    from proxyfier.rules import Action
+    from pyproxyfier.rules import Action
 
     for rule in engine.rules:
         if rule.action is Action.MOCK and rule.mock is not None:
@@ -415,7 +415,7 @@ def _validate_mock_assets(engine) -> list[str]:
 
 def cmd_install_ca(_args: argparse.Namespace) -> int:
     """Install the local CA into Local Machine Trusted Root."""
-    from proxyfier import certs
+    from pyproxyfier import certs
 
     try:
         certs.ensure_ca()
@@ -430,7 +430,7 @@ def cmd_install_ca(_args: argparse.Namespace) -> int:
 
 def cmd_uninstall_ca(_args: argparse.Namespace) -> int:
     """Remove the local CA from Local Machine Trusted Root."""
-    from proxyfier import certs
+    from pyproxyfier import certs
 
     try:
         certs.uninstall_ca()
@@ -443,9 +443,9 @@ def cmd_uninstall_ca(_args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Diagnose elevation, WinDivert driver, CA trust, and rules file."""
-    from proxyfier import certs
-    from proxyfier.dns_mitm import is_admin
-    from proxyfier.rules import RuleEngine, RuleValidationError
+    from pyproxyfier import certs
+    from pyproxyfier.dns_mitm import is_admin
+    from pyproxyfier.rules import RuleEngine, RuleValidationError
 
     ok = True
     if sys.platform != "win32":
@@ -472,7 +472,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"CA in Local Machine Root: {'yes' if installed else 'no'}")
         if ca_on_disk and not installed:
             print(
-                "Hint: run `python -m proxyfier install-ca` and click Yes on the "
+                "Hint: run `python -m pyproxyfier install-ca` and click Yes on the "
                 "Windows Root CA trust dialog if it appears."
             )
             ok = False
@@ -528,7 +528,7 @@ def _windows_doh_may_bypass_udp_dns() -> bool:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="proxyfier",
+        prog="pyproxyfier",
         description="Windows Proxifier-lite (WinDivert DNS/TCP MITM, local MOCK/BLOCK/DIRECT)",
     )
     sub = parser.add_subparsers(dest="command", required=True)

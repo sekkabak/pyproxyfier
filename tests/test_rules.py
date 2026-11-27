@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from proxyfier.rules import (
+from pyproxyfier.rules import (
     Action,
     Rule,
     RuleEngine,

@@ -9,9 +9,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from proxyfier import certs
-from proxyfier.rules import RuleEngine
-from proxyfier.tls_mitm import start_mock_server
+from pyproxyfier import certs
+from pyproxyfier.rules import RuleEngine
+from pyproxyfier.tls_mitm import start_mock_server
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_RULES = REPO_ROOT / "config" / "rules.example.yaml"
@@ -22,8 +22,8 @@ MOCK_BODY = b"local-mock-bytes"
 
 @pytest.fixture()
 def cert_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Isolate CA/leaf storage under a temp LOCALAPPDATA."""
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    """Isolate CA/leaf storage under a temp application directory."""
+    monkeypatch.setenv("PROXYFIER_DATA", str(tmp_path))
     return tmp_path
 
 
@@ -145,13 +145,13 @@ def test_other_cdnjs_path_forwards_to_upstream(cert_home: Path, tmp_path: Path) 
     server = start_mock_server("127.0.0.1", 0, engine, repo_root=tmp_path)
     try:
         with (
-            patch("proxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
+            patch("pyproxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
             patch(
-                "proxyfier.tls_mitm.socket.create_connection",
+                "pyproxyfier.tls_mitm.socket.create_connection",
                 return_value=mock_raw,
             ) as mock_conn,
             patch(
-                "proxyfier.tls_mitm.ssl.create_default_context",
+                "pyproxyfier.tls_mitm.ssl.create_default_context",
                 return_value=mock_ctx,
             ),
         ):
@@ -200,13 +200,13 @@ rules:
     server = start_mock_server("127.0.0.1", 0, engine, repo_root=REPO_ROOT)
     try:
         with (
-            patch("proxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
+            patch("pyproxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
             patch(
-                "proxyfier.tls_mitm.socket.create_connection",
+                "pyproxyfier.tls_mitm.socket.create_connection",
                 return_value=mock_raw,
             ),
             patch(
-                "proxyfier.tls_mitm.ssl.create_default_context",
+                "pyproxyfier.tls_mitm.ssl.create_default_context",
                 return_value=mock_ctx,
             ),
         ):
@@ -230,9 +230,9 @@ def test_upstream_unreachable_returns_502(cert_home: Path, tmp_path: Path) -> No
     server = start_mock_server("127.0.0.1", 0, engine, repo_root=tmp_path)
     try:
         with (
-            patch("proxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
+            patch("pyproxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
             patch(
-                "proxyfier.tls_mitm.socket.create_connection",
+                "pyproxyfier.tls_mitm.socket.create_connection",
                 side_effect=ConnectionRefusedError("offline"),
             ),
         ):

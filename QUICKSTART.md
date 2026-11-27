@@ -3,7 +3,7 @@
 ## Setup (once)
 
 ```powershell
-cd C:\projects\python-proxyfier
+cd C:\projects\pyproxyfier
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
@@ -13,8 +13,8 @@ WinDivert ships with `pydivert`; `run` needs an **Administrator** shell.
 
 ```powershell
 copy config\rules.example.yaml config\rules.yaml
-python -m proxyfier install-ca
-python -m proxyfier doctor --rules config/rules.yaml
+python -m pyproxyfier install-ca
+python -m pyproxyfier doctor --rules config/rules.yaml
 ```
 
 ## Run
@@ -22,15 +22,15 @@ python -m proxyfier doctor --rules config/rules.yaml
 **Administrator** PowerShell:
 
 ```powershell
-cd C:\projects\python-proxyfier
+cd C:\projects\pyproxyfier
 .\.venv\Scripts\Activate.ps1
-python -m proxyfier run --rules config/rules.yaml
+python -m pyproxyfier run --rules config/rules.yaml
 ```
 
 ## Troubleshooting
 
 - **`curl: (6) Could not resolve host` while `run` is up:** Start `run` in an **Administrator** shell (not only the test shell). Windows **DNS-over-HTTPS** skips UDP/53; leave default `--hosts-fallback` on so ruled names are in the hosts file.
-- **`run` exits immediately:** Run `python -m proxyfier doctor --rules config/rules.yaml` — you need **Administrator** and a working WinDivert driver.
+- **`run` exits immediately:** Run `python -m pyproxyfier doctor --rules config/rules.yaml` — you need **Administrator** and a working WinDivert driver.
 
 ## Test a mocked URL
 
@@ -56,10 +56,10 @@ On Linux, from the portable directory (the one that contains `app/`):
 ```bash
 cd /opt/pyproxyfier/app
 sudo python3 -m pip install cryptography PyYAML
-sudo python3 -m proxyfier serve --advertise 10.0.0.5 --rules config/rules.yaml
+sudo python3 -m pyproxyfier serve --advertise 10.0.0.5 --rules config/rules.yaml
 ```
 
-`sudo` is required because the server binds port 443. Do not install `pydivert` on Linux.
+`sudo` is required because the server binds port 443. Do not install `pydivert` on Linux. The CA and site certificates are stored in the `certs` folder next to the `pyproxyfier` package (`/opt/pyproxyfier/app/certs` on Linux, `app\certs` in the Windows portable folder).
 
 `--advertise` is that machine's LAN address. Copy the printed CA file to each Windows client and run `install-ca` there.
 
@@ -72,17 +72,17 @@ sh run.sh 10.0.0.5
 Windows does not need a copy of the rules or the CA. Administrator command prompt:
 
 ```bat
-proxyfier.bat run --server 10.0.0.5
+pyproxyfier.bat run --server 10.0.0.5
 ```
 
-That downloads `https://10.0.0.5/python-proxyfier/ca.crt`, trusts it, then keeps reading `https://10.0.0.5/python-proxyfier/rules.yaml`. Edit rules only on Linux. `listen_port` in the yaml is unused in this mode. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
+That downloads `https://10.0.0.5/pyproxyfier/ca.crt`, trusts it, then keeps reading `https://10.0.0.5/pyproxyfier/rules.yaml`. Edit rules only on Linux. `listen_port` in the yaml is unused in this mode. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
 
 ## Cleanup
 
 `Ctrl+C` in the admin shell, then:
 
 ```powershell
-python -m proxyfier uninstall-ca
+python -m pyproxyfier uninstall-ca
 ```
 
 ## Tests

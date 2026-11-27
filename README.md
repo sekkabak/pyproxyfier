@@ -1,4 +1,6 @@
-# python-proxyfier
+# pyproxyfier
+
+Version 1.0.
 
 Windows-only Proxifier-lite: process-aware DNS/TCP divert (WinDivert) with local **MOCK** / **BLOCK** / **DIRECT** rules and TLS MITM.
 
@@ -24,10 +26,10 @@ pip install -e ".[dev]"
 ## CLI
 
 ```powershell
-python -m proxyfier doctor --rules config/rules.yaml
-python -m proxyfier install-ca
-python -m proxyfier uninstall-ca
-python -m proxyfier run --rules config/rules.yaml
+python -m pyproxyfier doctor --rules config/rules.yaml
+python -m pyproxyfier install-ca
+python -m pyproxyfier uninstall-ca
+python -m pyproxyfier run --rules config/rules.yaml
 ```
 
 `doctor` checks elevation, WinDivert, CA files/trust store, rules YAML, and bundled assets.  
@@ -44,13 +46,13 @@ Requires **Administrator** shell for `run`, plus CA installed (`install-ca`).
 1. Elevate a shell; install CA (click **Yes** on the Windows trust dialog if it appears):
 
    ```powershell
-   python -m proxyfier install-ca
+   python -m pyproxyfier install-ca
    ```
 
 2. Start the service (stays in foreground):
 
    ```powershell
-   python -m proxyfier run --rules config/rules.yaml
+   python -m pyproxyfier run --rules config/rules.yaml
    ```
 
 3. Disconnect / disable internet on the NIC (optional but matches offline scenario).
@@ -71,7 +73,7 @@ Requires **Administrator** shell for `run`, plus CA installed (`install-ca`).
 6. Cleanup:
 
    ```powershell
-   python -m proxyfier uninstall-ca
+   python -m pyproxyfier uninstall-ca
    ```
 
 ### Process-specific rules
@@ -96,5 +98,5 @@ pytest -v
 
 ## Design / plan
 
-- Spec: `docs/superpowers/specs/2026-11-25-windows-proxyfier-lite-design.md`
-- Plan: `docs/superpowers/plans/2026-11-25-windows-proxyfier-lite.md`
+- Spec: `docs/superpowers/specs/2026-11-25-windows-pyproxyfier-lite-design.md`
+- Plan: `docs/superpowers/plans/2026-11-25-windows-pyproxyfier-lite.md`

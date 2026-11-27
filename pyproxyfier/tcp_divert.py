@@ -13,11 +13,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from proxyfier.dns_mitm import FAKE_IP_NETWORK, FakeIpMap
-from proxyfier import process_info
+from pyproxyfier.dns_mitm import FAKE_IP_NETWORK, FakeIpMap
+from pyproxyfier import process_info
 
 if TYPE_CHECKING:
-    from proxyfier.rules import RuleEngine
+    from pyproxyfier.rules import RuleEngine
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +156,7 @@ class TcpDivert:
             ) from exc
 
         self._divert = divert
-        from proxyfier.splice import TcpSplice
+        from pyproxyfier.splice import TcpSplice
 
         self._splice = TcpSplice(mitm_host=self.mitm_host, mitm_port=self.mitm_port)
         self._splice.bind_divert(divert)

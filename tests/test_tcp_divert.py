@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from proxyfier.dns_mitm import FakeIpMap
-from proxyfier.rules import RuleEngine
-from proxyfier.tcp_divert import (
+from pyproxyfier.dns_mitm import FakeIpMap
+from pyproxyfier.rules import RuleEngine
+from pyproxyfier.tcp_divert import (
     ConnectionTable,
     ConnEntry,
     TcpDivert,

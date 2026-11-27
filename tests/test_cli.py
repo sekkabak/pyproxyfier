@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from proxyfier.cli import main
+from pyproxyfier.cli import main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -15,13 +15,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_run_fails_without_admin(monkeypatch: pytest.MonkeyPatch) -> None:
     if sys.platform != "win32":
         pytest.skip("run is Windows-only")
-    monkeypatch.setattr("proxyfier.dns_mitm.is_admin", lambda: False)
+    monkeypatch.setattr("pyproxyfier.dns_mitm.is_admin", lambda: False)
     code = main(["run", "--rules", str(REPO_ROOT / "config" / "rules.yaml")])
     assert code == 1
 
 
 def test_run_fails_on_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("proxyfier.cli.sys.platform", "linux")
+    monkeypatch.setattr("pyproxyfier.cli.sys.platform", "linux")
     code = main(["run", "--rules", str(REPO_ROOT / "config" / "rules.yaml")])
     assert code == 1
 

@@ -1,7 +1,7 @@
 """Smoke tests that do not require WinDivert."""
 
-import proxyfier
+import pyproxyfier
 
 
-def test_import_proxyfier():
-    assert proxyfier.__version__
+def test_import_pyproxyfier():
+    assert pyproxyfier.__version__

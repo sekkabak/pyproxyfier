@@ -21,11 +21,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from proxyfier.certs import ensure_ca, issue_leaf
-from proxyfier.rules import Action
+from pyproxyfier.certs import ensure_ca, issue_leaf
+from pyproxyfier.rules import Action
 
 if TYPE_CHECKING:
-    from proxyfier.rules import Rule, RuleEngine
+    from pyproxyfier.rules import Rule, RuleEngine
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +170,7 @@ def start_mock_server(
                     if mtime != rules_mtime:
                         import yaml
 
-                        from proxyfier.rules import load_rules
+                        from pyproxyfier.rules import load_rules
 
                         engine_box[0] = load_rules(
                             yaml.safe_load(published_rules.read_text(encoding="utf-8")),
@@ -202,7 +202,7 @@ def start_mock_server(
 
     thread = threading.Thread(
         target=_serve,
-        name=f"proxyfier-mock-https-{actual_port}",
+        name=f"pyproxyfier-mock-https-{actual_port}",
         daemon=True,
     )
     thread.start()
@@ -300,14 +300,14 @@ def _handle_client(
 
 def _shared_response(path: str, *, rules_path: Path | None) -> HttpResponse | None:
     """CA and rules published so Windows can mirror this host over HTTPS."""
-    if path == "/python-proxyfier/ca.crt":
-        from proxyfier.certs import get_ca_paths
+    if path == "/pyproxyfier/ca.crt":
+        from pyproxyfier.certs import get_ca_paths
 
         cert_path, _key = get_ca_paths()
         if not cert_path.is_file():
             return HttpResponse(404, "Not Found", b"CA missing\n", "text/plain")
         return HttpResponse(200, "OK", cert_path.read_bytes(), "application/x-pem-file")
-    if path == "/python-proxyfier/rules.yaml":
+    if path == "/pyproxyfier/rules.yaml":
         if rules_path is None or not rules_path.is_file():
             return HttpResponse(404, "Not Found", b"rules missing\n", "text/plain")
         return HttpResponse(200, "OK", rules_path.read_bytes(), "application/yaml")
@@ -539,7 +539,7 @@ def _response_for_rule(
         return HttpResponse(200, "OK", data, rule.mock.content_type)
 
     if rule.action is Action.BLOCK:
-        body = b"Blocked by proxyfier rule.\n"
+        body = b"Blocked by pyproxyfier rule.\n"
         return HttpResponse(403, "Forbidden", body, "text/plain; charset=utf-8")
 
     raise ValueError(f"unexpected action for local response: {rule.action!r}")

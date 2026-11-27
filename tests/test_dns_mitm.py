@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from proxyfier.dns_mitm import (
+from pyproxyfier.dns_mitm import (
     WINDIVERT_DNS_FILTER,
     DnsMitm,
     DnsMitmError,
@@ -17,7 +17,7 @@ from proxyfier.dns_mitm import (
     hosts_from_rules,
     parse_dns_question,
 )
-from proxyfier.rules import RuleEngine, load_rules
+from pyproxyfier.rules import RuleEngine, load_rules
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_RULES = REPO_ROOT / "config" / "rules.example.yaml"

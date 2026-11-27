@@ -1,9 +1,9 @@
 #!/bin/sh
 cd "$(dirname "$0")" || exit 1
-if [ -d app/proxyfier ]; then
+if [ -d app/pyproxyfier ]; then
   cd app || exit 1
-elif [ ! -d proxyfier ]; then
-  echo "proxyfier package not found next to serve.sh or in ./app" >&2
+elif [ ! -d pyproxyfier ]; then
+  echo "pyproxyfier package not found next to serve.sh or in ./app" >&2
   exit 1
 fi
-exec python3 -m proxyfier serve "$@"
+exec python3 -m pyproxyfier serve "$@"

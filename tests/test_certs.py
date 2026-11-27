@@ -11,26 +11,26 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from proxyfier import certs
+from pyproxyfier import certs
 
 
 @pytest.fixture()
 def cert_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Isolate cert storage under a temp LOCALAPPDATA."""
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    """Isolate cert storage under a temp application directory."""
+    monkeypatch.setenv("PROXYFIER_DATA", str(tmp_path))
     return tmp_path
 
 
 def test_get_data_dir_uses_localappdata(cert_home: Path) -> None:
-    assert certs.get_data_dir() == cert_home / "python-proxyfier"
+    assert certs.get_data_dir() == cert_home
 
 
 def test_ensure_ca_creates_files(cert_home: Path) -> None:
     cert_path, key_path = certs.ensure_ca()
     assert cert_path.is_file()
     assert key_path.is_file()
-    assert cert_path == cert_home / "python-proxyfier" / "ca.crt"
-    assert key_path == cert_home / "python-proxyfier" / "ca.key"
+    assert cert_path == cert_home / "ca.crt"
+    assert key_path == cert_home / "ca.key"
 
     ca = x509.load_pem_x509_certificate(cert_path.read_bytes())
     cn = ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value

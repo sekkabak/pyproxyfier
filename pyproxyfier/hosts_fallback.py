@@ -2,7 +2,7 @@
 
 Windows may send DNS over HTTPS to 1.1.1.1 / 8.8.8.8, never hitting outbound UDP/53.
 Pre-seeding ``%SystemRoot%\\System32\\drivers\\etc\\hosts`` maps ruled names to the
-same fake IPs as :class:`~proxyfier.dns_mitm.DnsMitm`, so TCP divert still works.
+same fake IPs as :class:`~pyproxyfier.dns_mitm.DnsMitm`, so TCP divert still works.
 """
 
 from __future__ import annotations
@@ -12,10 +12,18 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
-from proxyfier.dns_mitm import FakeIpMap, _normalize_hostname
+from pyproxyfier.dns_mitm import FakeIpMap, _normalize_hostname
 
-_MARKER_BEGIN = "# python-proxyfier:begin"
-_MARKER_END = "# python-proxyfier:end"
+_MARKER_BEGIN = "# pyproxyfier:begin"
+_MARKER_END = "# pyproxyfier:end"
+_OLD_MARKERS = frozenset(
+    {
+        _MARKER_BEGIN,
+        _MARKER_END,
+        "# python-proxyfier:begin",
+        "# python-proxyfier:end",
+    }
+)
 
 
 def default_hosts_path() -> Path:
@@ -29,10 +37,10 @@ def _strip_managed_block(text: str) -> str:
     skip = False
     for line in lines:
         stripped = line.strip()
-        if stripped == _MARKER_BEGIN:
+        if stripped in _OLD_MARKERS and stripped.endswith(":begin"):
             skip = True
             continue
-        if stripped == _MARKER_END:
+        if stripped in _OLD_MARKERS and stripped.endswith(":end"):
             skip = False
             continue
         if not skip:

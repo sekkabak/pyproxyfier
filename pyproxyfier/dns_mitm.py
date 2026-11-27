@@ -20,7 +20,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from proxyfier.rules import RuleEngine
+    from pyproxyfier.rules import RuleEngine
 
 logger = logging.getLogger(__name__)
 
@@ -217,7 +217,7 @@ class DnsMitm:
         fake_ip_map: FakeIpMap | None = None,
         engine: RuleEngine | None = None,
     ) -> None:
-        from proxyfier.rules import RuleEngine as _RuleEngine
+        from pyproxyfier.rules import RuleEngine as _RuleEngine
 
         self.fake_ip_map = fake_ip_map or FakeIpMap()
         host_set: set[str] = set()

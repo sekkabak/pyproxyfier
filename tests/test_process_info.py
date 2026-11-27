@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from proxyfier import process_info
+from pyproxyfier import process_info
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only APIs")

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from proxyfier.dns_mitm import FakeIpMap
-from proxyfier.hosts_fallback import (
+from pyproxyfier.dns_mitm import FakeIpMap
+from pyproxyfier.hosts_fallback import (
     _MARKER_BEGIN,
     _MARKER_END,
     apply_hosts_fallback,
