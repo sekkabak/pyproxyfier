@@ -122,9 +122,9 @@ def listen_port_from_data(data: Any, *, source: str | None = None) -> int | None
         raise RuleValidationError(f"'listen_port' must be an integer{where}")
     if raw < 1 or raw > 65535:
         raise RuleValidationError(f"'listen_port' out of range (1-65535): {raw}{where}")
-    if raw == 9081:
+    if raw != 443:
         raise RuleValidationError(
-            f"'listen_port' 9081 is reserved for the local CRL server{where}"
+            f"'listen_port' must be 443; only ports 80 and 443 are served{where}"
         )
     return raw
 

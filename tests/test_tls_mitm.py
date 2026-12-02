@@ -13,6 +13,9 @@ from pyproxyfier import certs
 from pyproxyfier.rules import RuleEngine
 from pyproxyfier.tls_mitm import start_mock_server
 
+_real_create_default_context = ssl.create_default_context
+_real_create_connection = socket.create_connection
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_RULES = REPO_ROOT / "config" / "rules.example.yaml"
 CDNJS = "cdnjs.cloudflare.com"
@@ -61,8 +64,8 @@ def _https_get(
     server_hostname: str,
     ca_cert: Path,
 ) -> tuple[int, bytes, dict[str, str]]:
-    ctx = ssl.create_default_context(cafile=str(ca_cert))
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+    ctx = _real_create_default_context(cafile=str(ca_cert))
+    with _real_create_connection(("127.0.0.1", port), timeout=5) as raw:
         with ctx.wrap_socket(raw, server_hostname=server_hostname) as tls:
             req = (
                 f"GET {path} HTTP/1.1\r\n"
@@ -178,6 +181,8 @@ def test_no_matching_rule_defaults_to_direct(cert_home: Path, tmp_path: Path) ->
     rules_path = tmp_path / "rules.yaml"
     rules_path.write_text(
         """
+origins:
+  cdnjs.cloudflare.com: 203.0.113.10
 rules:
   - name: offline-jquery-only
     process: "*"

@@ -1,6 +1,6 @@
 # pyproxyfier
 
-Serves chosen HTTPS URLs from your own files. Other paths on those hosts can be sent to a fixed IP address. Windows does not need a free port 443.
+Serves chosen HTTPS URLs from your own files. Other paths on those hosts can be sent to a fixed IP address. The process listens only on ports 443 and 80.
 
 ## What it does
 
@@ -25,7 +25,7 @@ Open `https://10.0.0.5/pyproxyfier/admin` and sign in as `admin`. The password i
 Run as Administrator, from the portable folder:
 
 ```bat
-pyproxyfier.bat run --server 10.0.0.5
+pyproxyfier.bat 10.0.0.5
 ```
 
 Windows downloads the CA and the rules from the Linux host and installs the CA for every account. Then `https://the.host/your/path` is answered by Linux.

@@ -95,18 +95,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         mitm_port=0,
         ruled_ports=ports_from_rules(engine),
     )
-    from pyproxyfier.certs import start_crl_http_server
+    from pyproxyfier.certs import write_crl
 
     try:
-        crl_thread = start_crl_http_server()
+        write_crl()
     except OSError as exc:
-        return _fail(f"Failed to start CRL server on 127.0.0.1:9081 ({exc})")
+        return _fail(f"Failed to write CRL ({exc})")
 
-    # Listen on 9080. Ruled names use a fake IP, so IIS can keep TCP 443.
-    if configured_port is None:
-        listen_port = 9080 if args.hosts_fallback else 0
-    else:
-        listen_port = configured_port
+    listen_port = 443
+    del configured_port
     route_added = False
     if args.hosts_fallback and dns.hosts:
         from pyproxyfier.fake_route import add_fake_route
@@ -115,7 +112,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             add_fake_route()
             route_added = True
         except OSError as exc:
-            getattr(crl_thread, "httpd").shutdown()
             return _fail(f"Failed to add route for fake addresses ({exc})")
     try:
         mock = start_mock_server(
@@ -129,7 +125,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             http_port=80,
         )
     except OSError as exc:
-        getattr(crl_thread, "httpd").shutdown()
         if route_added:
             from pyproxyfier.fake_route import remove_fake_route
 
@@ -143,7 +138,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         tcp.start()
     except Exception as exc:  # noqa: BLE001
         mock.stop()
-        getattr(crl_thread, "httpd").shutdown()
         if route_added:
             from pyproxyfier.fake_route import remove_fake_route
 
@@ -184,7 +178,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         tcp.stop()
         dns.stop()
         mock.stop()
-        getattr(crl_thread, "httpd").shutdown()
         if route_added:
             from pyproxyfier.fake_route import remove_fake_route
 
@@ -204,15 +197,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 def _download_server(server: str):
     """Return ``(ca_path, rules_document)`` from the Linux server.
 
-    Certificates and the rules file are fetched over plain HTTP on port 9081.
+    Certificates and the rules file are fetched over plain HTTP on port 80.
     """
     from urllib.request import urlopen
 
     import yaml
 
-    from pyproxyfier.certs import CRL_HTTP_PORT, LEAVES_DIRNAME, get_data_dir, install_shared_ca
+    from pyproxyfier.certs import LEAVES_DIRNAME, get_data_dir, install_shared_ca
 
-    http = f"http://{server}:{CRL_HTTP_PORT}"
+    http = f"http://{server}"
 
     def _fetch(url: str) -> bytes:
         try:
@@ -223,21 +216,24 @@ def _download_server(server: str):
 
     ca_pem = _fetch(f"{http}/pyproxyfier/ca.crt")
     ca_path = install_shared_ca(ca_pem)
-    names = [line.strip() for line in _fetch(f"{http}/pyproxyfier/leaves.txt").decode("utf-8").splitlines() if line.strip()]
+    try:
+        listing = _fetch(f"{http}/pyproxyfier/leaves.txt")
+    except RuntimeError:
+        listing = b""
+    names = [line.strip() for line in listing.decode("utf-8").splitlines() if line.strip()]
     leaves = get_data_dir() / LEAVES_DIRNAME
     for name in names:
         if Path(name).name != name:
             continue
-        dest = leaves / name / "cert.pem"
-        if dest.is_file():
-            continue
         body = _fetch(f"{http}/pyproxyfier/leaves/{name}/cert.pem")
+        dest = leaves / name / "cert.pem"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(body)
     text = _fetch(f"{http}/pyproxyfier/rules.yaml").decode("utf-8")
     doc = yaml.safe_load(text)
     if not isinstance(doc, dict):
         raise RuntimeError("remote rules.yaml is not a mapping")
+    doc.pop("listen_port", None)
     doc["redirect_ip"] = server
     return ca_path, doc
 
@@ -245,7 +241,7 @@ def _download_server(server: str):
 def _cmd_run_from_server(args: argparse.Namespace) -> int:
     """Trust the Linux CA, mirror its rules, and point those names at it."""
     from pyproxyfier.dns_mitm import DnsMitm, FakeIpMap, is_admin
-    from pyproxyfier.rules import RuleValidationError, load_rules, redirect_ip_from_data
+    from pyproxyfier.rules import load_rules, redirect_ip_from_data
 
     if sys.platform != "win32":
         return _fail("pyproxyfier run is only supported on Windows")
@@ -254,16 +250,20 @@ def _cmd_run_from_server(args: argparse.Namespace) -> int:
 
     server = str(args.server).strip()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    try:
-        _ca_path, rules_doc = _download_server(server)
-        engine = load_rules(rules_doc, source=f"https://{server}/pyproxyfier/rules.yaml")
-        redirect_ip = redirect_ip_from_data(rules_doc)
-    except RuleValidationError as exc:
-        return _fail(f"Invalid remote rules: {exc}")
-    except Exception as exc:  # noqa: BLE001
-        return _fail(f"Failed to download CA or rules from {server} ({exc})")
-    if not redirect_ip:
-        return _fail(f"Remote rules did not yield an address for {server}")
+    log = logging.getLogger(__name__)
+    while True:
+        try:
+            _ca_path, rules_doc = _download_server(server)
+            engine = load_rules(rules_doc, source=f"http://{server}/pyproxyfier/rules.yaml")
+            redirect_ip = redirect_ip_from_data(rules_doc)
+            if not redirect_ip:
+                raise RuntimeError("remote rules did not include an address")
+            break
+        except KeyboardInterrupt:
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Linux HTTP server %s is not ready (%s); retrying", server, exc)
+            time.sleep(5)
 
     fake_map = FakeIpMap()
     dns = DnsMitm.from_rule_engine(engine, fake_ip_map=fake_map)
@@ -314,7 +314,9 @@ def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, ser
             for host, ip in rows:
                 logging.getLogger(__name__).info("hosts fallback: %s -> %s", host, ip)
         except OSError as exc:
-            return _fail(f"Failed to update hosts file for ruled names ({exc})")
+            logging.getLogger(__name__).warning(
+                "hosts file was not updated (%s); DNS redirect still starts", exc
+            )
     dns.answer_ip = redirect_ip
     try:
         dns.start()
@@ -369,7 +371,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     """Serve MOCK/BLOCK/DIRECT HTTPS. Intended for a Linux host that can bind 443."""
     import yaml
 
-    from pyproxyfier.certs import configure_crl, publish_rules_file, start_crl_http_server
+    from pyproxyfier.certs import configure_crl, publish_rules_file
     from pyproxyfier.rules import RuleValidationError, load_rules
     from pyproxyfier.tls_mitm import start_mock_server
 
@@ -385,15 +387,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     publish_rules_file(rules_path)
-    crl_url = configure_crl(advertise_host=args.advertise, bind_host=args.bind)
-    try:
-        crl_thread = start_crl_http_server()
-    except OSError as exc:
-        return _fail(f"Failed to start CRL server ({exc})")
+    if args.port != 443:
+        return _fail("HTTPS is served only on port 443")
+    crl_url = configure_crl(advertise_host=args.advertise, bind_host=args.bind, port=80)
     try:
         mock = start_mock_server(
             args.bind,
-            args.port,
+            443,
             engine,
             repo_root=REPO_ROOT,
             match_port=443,
@@ -403,8 +403,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             http_port=80,
         )
     except OSError as exc:
-        getattr(crl_thread, "httpd").shutdown()
-        return _fail(f"Failed to listen on {args.bind}:{args.port} ({exc})")
+        return _fail(f"Failed to listen on {args.bind}:443 ({exc})")
 
     from pyproxyfier.admin_ui import ensure_admin_password
 
@@ -430,7 +429,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
             time.sleep(0.5)
     finally:
         mock.stop()
-        getattr(crl_thread, "httpd").shutdown()
     return 0
 
 

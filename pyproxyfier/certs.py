@@ -30,8 +30,8 @@ CA_CERT_FILENAME = "ca.crt"
 CA_KEY_FILENAME = "ca.key"
 LEAVES_DIRNAME = "leaves"
 CA_CRL_FILENAME = "ca.crl"
-CRL_HTTP_PORT = 9081
-CRL_URL = f"http://127.0.0.1:{CRL_HTTP_PORT}/ca.crl"
+CRL_HTTP_PORT = 80
+CRL_URL = "http://127.0.0.1/ca.crl"
 _CRL_BIND = ("127.0.0.1", CRL_HTTP_PORT)
 _RULES_FILE: Path | None = None
 
@@ -52,7 +52,10 @@ def configure_crl(*, advertise_host: str, bind_host: str = "0.0.0.0", port: int 
     host = advertise_host.strip()
     if not host:
         raise ValueError("advertise_host must be non-empty")
-    CRL_URL = f"http://{host}:{port}/ca.crl"
+    if port == 80:
+        CRL_URL = f"http://{host}/ca.crl"
+    else:
+        CRL_URL = f"http://{host}:{port}/ca.crl"
     _CRL_BIND = (bind_host, port)
     return CRL_URL
 
@@ -332,6 +335,37 @@ def write_crl() -> Path:
     return path
 
 
+def http_public_body(path: str) -> tuple[bytes, str] | None:
+    """CRL, CA, rules, and leaf certs served on plain HTTP port 80."""
+    if path == "/ca.crl":
+        der = crl_path()
+        if not der.is_file():
+            write_crl()
+        return der.read_bytes(), "application/pkix-crl"
+    if path == "/pyproxyfier/ca.crt":
+        cert_file, _key = get_ca_paths()
+        if not cert_file.is_file():
+            return None
+        return cert_file.read_bytes(), "application/x-pem-file"
+    if path == "/pyproxyfier/rules.yaml" and _RULES_FILE is not None and _RULES_FILE.is_file():
+        return _RULES_FILE.read_bytes(), "application/yaml"
+    if path == "/pyproxyfier/leaves.txt":
+        lines = []
+        leaves = get_data_dir() / LEAVES_DIRNAME
+        if leaves.is_dir():
+            for child in sorted(leaves.iterdir()):
+                if (child / "cert.pem").is_file():
+                    lines.append(child.name)
+        return ("\n".join(lines) + "\n").encode("utf-8"), "text/plain"
+    if path.startswith("/pyproxyfier/leaves/") and path.endswith("/cert.pem"):
+        name = path[len("/pyproxyfier/leaves/") : -len("/cert.pem")]
+        leaf = get_data_dir() / LEAVES_DIRNAME / name / "cert.pem"
+        if not leaf.is_file() or name != Path(name).name:
+            return None
+        return leaf.read_bytes(), "application/x-pem-file"
+    return None
+
+
 def start_crl_http_server() -> threading.Thread:
     """Serve ``ca.crl`` at ``CRL_URL`` so Windows can complete revocation checks."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -450,15 +484,19 @@ def _crypt32():
     return crypt32, ctypes, wintypes
 
 
-def _open_root_store():
+def _open_root_store(*, readonly: bool = False):
     crypt32, ctypes, _w = _crypt32()
     CERT_STORE_PROV_SYSTEM = 10
     CERT_SYSTEM_STORE_LOCAL_MACHINE = 0x00020000
+    CERT_STORE_READONLY_FLAG = 0x8000
+    flags = CERT_SYSTEM_STORE_LOCAL_MACHINE
+    if readonly:
+        flags |= CERT_STORE_READONLY_FLAG
     store = crypt32.CertOpenStore(
         CERT_STORE_PROV_SYSTEM,
         0,
         None,
-        CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        flags,
         "ROOT",
     )
     if not store:
@@ -539,7 +577,7 @@ def is_ca_installed() -> bool:
     der = _ca_der()
     if der is None:
         return False
-    crypt32, ctypes, store = _open_root_store()
+    crypt32, ctypes, store = _open_root_store(readonly=True)
     try:
         ctx = _find_ca_context(crypt32, ctypes, store, der)
         if ctx:

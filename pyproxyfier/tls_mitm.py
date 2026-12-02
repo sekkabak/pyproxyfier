@@ -345,6 +345,13 @@ def _handle_plain(
             _send_response(client, HttpResponse(204, "No Content", b""))  # type: ignore[arg-type]
             return
         host = (headers.get("host") or "localhost").split(":", 1)[0].strip().lower()
+        from pyproxyfier.certs import http_public_body
+
+        public = http_public_body(path.split("?", 1)[0])
+        if public is not None:
+            body, content_type = public
+            _send_response(client, HttpResponse(200, "OK", body, content_type))  # type: ignore[arg-type]
+            return
         proc = process_name_provider(addr) if process_name_provider else process_name
         rule = rule_engine.match(proc, host=host, port=80, path=path)
         if rule is not None and rule.action in (Action.MOCK, Action.BLOCK):

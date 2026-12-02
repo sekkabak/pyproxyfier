@@ -24,13 +24,13 @@ def _engine_from_yaml(text: str) -> RuleEngine:
 
 def test_listen_port_defaults_and_validation():
     assert listen_port_from_data({"rules": []}) is None
-    assert listen_port_from_data({"listen_port": 8443, "rules": []}) == 8443
+    assert listen_port_from_data({"listen_port": 443, "rules": []}) == 443
     with pytest.raises(RuleValidationError):
-        listen_port_from_data({"listen_port": 9081})
+        listen_port_from_data({"listen_port": 9080})
     with pytest.raises(RuleValidationError):
         listen_port_from_data({"listen_port": "443"})
     doc = yaml.safe_load(EXAMPLE_RULES.read_text(encoding="utf-8"))
-    assert listen_port_from_data(doc) == 9080
+    assert listen_port_from_data(doc) is None
 
 
 def test_load_example_rules_yaml():
@@ -39,7 +39,6 @@ def test_load_example_rules_yaml():
 
 
 _SAMPLE = """
-listen_port: 9080
 rules:
   - name: offline-jquery
     process: "*"

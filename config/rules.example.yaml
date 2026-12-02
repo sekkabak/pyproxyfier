@@ -1,7 +1,6 @@
-# Local HTTPS listen port when this Windows host serves the files itself.
-listen_port: 9080
+# HTTPS is served on 443 and plain HTTP on 80.
 
-# Set this instead of serving locally when a Linux host owns TCP 443.
+# Set this when a Linux host owns TCP 443.
 # redirect_ip: 10.0.0.5
 
 # Real addresses used when a rule action is DIRECT. The server does not resolve DNS.

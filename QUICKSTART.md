@@ -45,7 +45,7 @@ fc /b out.bin assets\your-file
 
 Edit `config/rules.yaml`, then stop and restart `run`.
 
-`listen_port` defaults to **9080**. Ruled names resolve to a fake address in `198.18.0.0/15`. The app completes those TCP connections and relays them to `127.0.0.1:9080`. It does not bind or forward TCP 443, so IIS can keep `0.0.0.0:443`. `9081` is the certificate revocation port.
+HTTPS is served on **443** and plain HTTP on **80**. Those are the only listening ports. Ruled names resolve to a fake address in `198.18.0.0/15`. The app completes those TCP connections and relays them to `127.0.0.1:443` (HTTPS) or port 80. The certificate revocation list is `http://127.0.0.1/ca.crl`.
 
 ## Linux file server
 
@@ -75,7 +75,7 @@ Windows does not need a copy of the rules or the CA. Administrator command promp
 pyproxyfier.bat run --server 10.0.0.5
 ```
 
-That downloads the CA and site certificates from `http://10.0.0.5:9081/pyproxyfier/ca.crt`, installs the CA for every Windows account, then keeps reading `https://10.0.0.5/pyproxyfier/rules.yaml`. Existing certificate files are not replaced. Windows has no local rules file in this mode. Edit only the admin page on Linux. `listen_port` in the yaml is unused. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
+`pyproxyfier.bat` downloads the CA and site certificates from `http://10.0.0.5/pyproxyfier/ca.crt` and replaces any copies already on disk. It installs the CA for every Windows account, then keeps reading `http://10.0.0.5/pyproxyfier/rules.yaml`. If the Linux host is down, the launcher waits and tries again. `config\rules.yaml` on Windows is not used. Edit only the admin page on Linux. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
 
 ## Cleanup
 
