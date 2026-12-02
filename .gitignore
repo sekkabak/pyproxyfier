@@ -11,6 +11,7 @@ certs/
 *.pem
 _ca_blob.bin
 
+dist/
 run.out
 run.err
 *.out

@@ -33,6 +33,13 @@ CA_CRL_FILENAME = "ca.crl"
 CRL_HTTP_PORT = 9081
 CRL_URL = f"http://127.0.0.1:{CRL_HTTP_PORT}/ca.crl"
 _CRL_BIND = ("127.0.0.1", CRL_HTTP_PORT)
+_RULES_FILE: Path | None = None
+
+
+def publish_rules_file(path: Path) -> None:
+    """Serve this rules file on the plain HTTP port used for the CA."""
+    global _RULES_FILE
+    _RULES_FILE = path
 
 
 def configure_crl(*, advertise_host: str, bind_host: str = "0.0.0.0", port: int = CRL_HTTP_PORT) -> str:
@@ -344,6 +351,9 @@ def start_crl_http_server() -> threading.Thread:
                     return
                 body = cert_file.read_bytes()
                 content_type = "application/x-pem-file"
+            elif path == "/pyproxyfier/rules.yaml" and _RULES_FILE is not None and _RULES_FILE.is_file():
+                body = _RULES_FILE.read_bytes()
+                content_type = "application/yaml"
             elif path == "/pyproxyfier/leaves.txt":
                 lines = []
                 leaves = get_data_dir() / LEAVES_DIRNAME

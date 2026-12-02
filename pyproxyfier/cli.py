@@ -204,10 +204,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 def _download_server(server: str):
     """Return ``(ca_path, rules_document)`` from the Linux server.
 
-    Certificates are fetched over plain HTTP. The rules file is fetched over HTTPS
-    after the CA is trusted.
+    Certificates and the rules file are fetched over plain HTTP on port 9081.
     """
-    import ssl
     from urllib.request import urlopen
 
     import yaml
@@ -215,11 +213,17 @@ def _download_server(server: str):
     from pyproxyfier.certs import CRL_HTTP_PORT, LEAVES_DIRNAME, get_data_dir, install_shared_ca
 
     http = f"http://{server}:{CRL_HTTP_PORT}"
-    with urlopen(f"{http}/pyproxyfier/ca.crt", timeout=15) as resp:
-        ca_pem = resp.read()
+
+    def _fetch(url: str) -> bytes:
+        try:
+            with urlopen(url, timeout=15) as resp:
+                return resp.read()
+        except Exception as exc:
+            raise RuntimeError(f"{url} ({exc})") from exc
+
+    ca_pem = _fetch(f"{http}/pyproxyfier/ca.crt")
     ca_path = install_shared_ca(ca_pem)
-    with urlopen(f"{http}/pyproxyfier/leaves.txt", timeout=15) as resp:
-        names = [line.strip() for line in resp.read().decode("utf-8").splitlines() if line.strip()]
+    names = [line.strip() for line in _fetch(f"{http}/pyproxyfier/leaves.txt").decode("utf-8").splitlines() if line.strip()]
     leaves = get_data_dir() / LEAVES_DIRNAME
     for name in names:
         if Path(name).name != name:
@@ -227,13 +231,10 @@ def _download_server(server: str):
         dest = leaves / name / "cert.pem"
         if dest.is_file():
             continue
-        with urlopen(f"{http}/pyproxyfier/leaves/{name}/cert.pem", timeout=15) as resp:
-            body = resp.read()
+        body = _fetch(f"{http}/pyproxyfier/leaves/{name}/cert.pem")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(body)
-    trusted = ssl.create_default_context(cafile=str(ca_path))
-    with urlopen(f"https://{server}/pyproxyfier/rules.yaml", context=trusted, timeout=15) as resp:
-        text = resp.read().decode("utf-8")
+    text = _fetch(f"{http}/pyproxyfier/rules.yaml").decode("utf-8")
     doc = yaml.safe_load(text)
     if not isinstance(doc, dict):
         raise RuntimeError("remote rules.yaml is not a mapping")
@@ -368,7 +369,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     """Serve MOCK/BLOCK/DIRECT HTTPS. Intended for a Linux host that can bind 443."""
     import yaml
 
-    from pyproxyfier.certs import configure_crl, start_crl_http_server
+    from pyproxyfier.certs import configure_crl, publish_rules_file, start_crl_http_server
     from pyproxyfier.rules import RuleValidationError, load_rules
     from pyproxyfier.tls_mitm import start_mock_server
 
@@ -383,6 +384,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return _fail(f"Invalid rules YAML: {exc}")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    publish_rules_file(rules_path)
     crl_url = configure_crl(advertise_host=args.advertise, bind_host=args.bind)
     try:
         crl_thread = start_crl_http_server()
