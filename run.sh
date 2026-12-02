@@ -18,9 +18,14 @@ The server publishes:
   https://${ip}/pyproxyfier/ca.crt
   https://${ip}/pyproxyfier/rules.yaml
 
+Admin (user admin, password printed on first start, also certs/admin.password):
+  https://${ip}/pyproxyfier/admin
+
+Set an original A record for every host that uses DIRECT. The server does not resolve DNS.
+
 Windows, Administrator command prompt. Do not copy the CA or the rules file by hand:
 
-  cd C:\\path\\to\\pyproxyfier-0.1.0-portable
+  cd C:\\path\\to\\pyproxyfier-1.0.0-portable
   pyproxyfier.bat run --server ${ip}
 
 Parameters:

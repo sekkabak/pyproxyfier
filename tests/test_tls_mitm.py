@@ -31,6 +31,8 @@ def _rules_file(tmp_path: Path, asset: Path) -> Path:
     rules = tmp_path / "rules.yaml"
     rules.write_text(
         f"""
+origins:
+  {CDNJS}: 203.0.113.10
 rules:
   - name: mock-file
     process: "*"
@@ -145,7 +147,6 @@ def test_other_cdnjs_path_forwards_to_upstream(cert_home: Path, tmp_path: Path) 
     server = start_mock_server("127.0.0.1", 0, engine, repo_root=tmp_path)
     try:
         with (
-            patch("pyproxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
             patch(
                 "pyproxyfier.tls_mitm.socket.create_connection",
                 return_value=mock_raw,
@@ -200,7 +201,6 @@ rules:
     server = start_mock_server("127.0.0.1", 0, engine, repo_root=REPO_ROOT)
     try:
         with (
-            patch("pyproxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
             patch(
                 "pyproxyfier.tls_mitm.socket.create_connection",
                 return_value=mock_raw,
@@ -230,7 +230,6 @@ def test_upstream_unreachable_returns_502(cert_home: Path, tmp_path: Path) -> No
     server = start_mock_server("127.0.0.1", 0, engine, repo_root=tmp_path)
     try:
         with (
-            patch("pyproxyfier.tls_mitm._public_ipv4", return_value="203.0.113.10"),
             patch(
                 "pyproxyfier.tls_mitm.socket.create_connection",
                 side_effect=ConnectionRefusedError("offline"),

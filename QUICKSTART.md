@@ -61,7 +61,7 @@ sudo python3 -m pyproxyfier serve --advertise 10.0.0.5 --rules config/rules.yaml
 
 `sudo` is required because the server binds port 443. Do not install `pydivert` on Linux. The CA and site certificates are stored in the `certs` folder next to the `pyproxyfier` package (`/opt/pyproxyfier/app/certs` on Linux, `app\certs` in the Windows portable folder).
 
-`--advertise` is that machine's LAN address. Copy the printed CA file to each Windows client and run `install-ca` there.
+`--advertise` is that machine's LAN address. The first start prints the admin password. Open `https://10.0.0.5/pyproxyfier/admin` and sign in as `admin`. The password file is `certs/admin.password`. Edit hosts, original A records, and file uploads there. A DIRECT rule connects to the stored A record and does not look up DNS.
 
 `run.sh` on Linux prints both commands. Pass the LAN address:
 
@@ -75,7 +75,7 @@ Windows does not need a copy of the rules or the CA. Administrator command promp
 pyproxyfier.bat run --server 10.0.0.5
 ```
 
-That downloads `https://10.0.0.5/pyproxyfier/ca.crt`, trusts it, then keeps reading `https://10.0.0.5/pyproxyfier/rules.yaml`. Edit rules only on Linux. `listen_port` in the yaml is unused in this mode. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
+That downloads the CA and site certificates from `http://10.0.0.5:9081/pyproxyfier/ca.crt`, installs the CA for every Windows account, then keeps reading `https://10.0.0.5/pyproxyfier/rules.yaml`. Existing certificate files are not replaced. Windows has no local rules file in this mode. Edit only the admin page on Linux. `listen_port` in the yaml is unused. Clients open `https://name/` and talk to `10.0.0.5` on port 443.
 
 ## Cleanup
 

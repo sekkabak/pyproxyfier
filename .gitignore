@@ -17,3 +17,6 @@ run.err
 *.out
 
 config/rules.yaml
+config/uploads/
+pyproxyfier-service.cmd
+service.log

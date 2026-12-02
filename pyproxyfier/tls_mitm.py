@@ -44,6 +44,7 @@ class HttpResponse:
     reason: str
     body: bytes
     content_type: str | None = None
+    extra_headers: list[tuple[str, str]] | None = None
 
 
 class MockHttpsServer:
@@ -98,6 +99,8 @@ def start_mock_server(
     repo_root: Path | str | None = None,
     match_port: int | None = None,
     rules_path: Path | str | None = None,
+    default_host: str = "localhost",
+    http_port: int | None = None,
 ) -> MockHttpsServer:
     """Start a local TLS HTTPS mock server.
 
@@ -142,7 +145,7 @@ def start_mock_server(
         logical_port = actual_port
 
     stop_event = threading.Event()
-    tls_ctx = _build_server_ssl_context()
+    tls_ctx = _build_server_ssl_context(default_host)
     published_rules = Path(rules_path) if rules_path is not None else None
     engine_box: list[RuleEngine] = [rule_engine]
     rules_mtime = published_rules.stat().st_mtime if published_rules and published_rules.is_file() else 0.0
@@ -206,6 +209,17 @@ def start_mock_server(
         daemon=True,
     )
     thread.start()
+    if http_port:
+        _start_http_listener(
+            bind_host,
+            http_port,
+            engine_box,
+            published_rules,
+            process_name=process_name,
+            process_name_provider=process_name_provider,
+            repo_root=root,
+            stop_event=stop_event,
+        )
     return MockHttpsServer(
         listen,
         thread,
@@ -215,10 +229,11 @@ def start_mock_server(
     )
 
 
-def _build_server_ssl_context() -> ssl.SSLContext:
+def _build_server_ssl_context(default_host: str = "localhost") -> ssl.SSLContext:
     """TLS server context with SNI → per-host leaf via ``issue_leaf``."""
     # Default chain for clients that omit SNI; replaced per-connection on SNI.
-    default_cert, default_key = issue_leaf("localhost")
+    logger.info("default certificate host %s", default_host)
+    default_cert, default_key = issue_leaf(default_host)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(default_cert), str(default_key))
 
@@ -227,9 +242,11 @@ def _build_server_ssl_context() -> ssl.SSLContext:
         server_name: str | None,
         _initial_ctx: ssl.SSLContext,
     ) -> None:
-        host = (server_name or "localhost").strip().lower().rstrip(".")
+        if not server_name:
+            return
+        host = server_name.strip().lower().rstrip(".")
         if not host:
-            host = "localhost"
+            return
         cert_path, key_path = issue_leaf(host)
         new_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         new_ctx.load_cert_chain(str(cert_path), str(key_path))
@@ -237,6 +254,121 @@ def _build_server_ssl_context() -> ssl.SSLContext:
 
     ctx.sni_callback = _sni_callback
     return ctx
+
+
+def _start_http_listener(
+    bind_host: str,
+    http_port: int,
+    engine_box: list[RuleEngine],
+    rules_path: Path | None,
+    *,
+    process_name: str,
+    process_name_provider: ProcessNameProvider | None,
+    repo_root: Path,
+    stop_event: threading.Event,
+) -> None:
+    """Plain HTTP on port 80. DIRECT uses the port-80 A record."""
+    try:
+        listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen.bind((bind_host, http_port))
+        listen.listen(128)
+        listen.settimeout(1.0)
+    except OSError as exc:
+        logger.warning("plain HTTP port %s unavailable: %s", http_port, exc)
+        return
+
+    mtime = rules_path.stat().st_mtime if rules_path and rules_path.is_file() else 0.0
+
+    def _loop() -> None:
+        nonlocal mtime
+        while not stop_event.is_set():
+            try:
+                client, addr = listen.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                if rules_path is not None and rules_path.is_file():
+                    current = rules_path.stat().st_mtime
+                    if current != mtime:
+                        import yaml
+
+                        from pyproxyfier.rules import load_rules
+
+                        engine_box[0] = load_rules(
+                            yaml.safe_load(rules_path.read_text(encoding="utf-8")),
+                            source=str(rules_path),
+                        )
+                        mtime = current
+                _handle_plain(
+                    client,
+                    addr,
+                    rule_engine=engine_box[0],
+                    rules_path=rules_path,
+                    process_name=process_name,
+                    process_name_provider=process_name_provider,
+                    repo_root=repo_root,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("HTTP client handler failed for %s", addr)
+                try:
+                    client.close()
+                except OSError:
+                    pass
+        try:
+            listen.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=_loop, name=f"pyproxyfier-http-{http_port}", daemon=True).start()
+    logger.info("plain HTTP listening on %s:%s", bind_host, http_port)
+
+
+def _handle_plain(
+    client: socket.socket,
+    addr: tuple[str, int],
+    *,
+    rule_engine: RuleEngine,
+    rules_path: Path | None,
+    process_name: str,
+    process_name_provider: ProcessNameProvider | None,
+    repo_root: Path,
+) -> None:
+    try:
+        request = _read_http_request(client)  # type: ignore[arg-type]
+        if request is None:
+            return
+        method, path, headers, request_bytes = request
+        if method.upper() == "OPTIONS":
+            _send_response(client, HttpResponse(204, "No Content", b""))  # type: ignore[arg-type]
+            return
+        host = (headers.get("host") or "localhost").split(":", 1)[0].strip().lower()
+        proc = process_name_provider(addr) if process_name_provider else process_name
+        rule = rule_engine.match(proc, host=host, port=80, path=path)
+        if rule is not None and rule.action in (Action.MOCK, Action.BLOCK):
+            file_root = rules_path.parent if rules_path is not None else repo_root
+            _send_response(client, _response_for_rule(rule, repo_root=file_root))  # type: ignore[arg-type]
+            return
+        origin = rule_engine.origin_for(host, 80)
+        if not origin:
+            _send_response(  # type: ignore[arg-type]
+                client,
+                HttpResponse(
+                    502,
+                    "Bad Gateway",
+                    f"No original A record for {host} port 80.\n".encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                ),
+            )
+            return
+        _forward_to_upstream(client, request_bytes, host, 80, origin)  # type: ignore[arg-type]
+    finally:
+        try:
+            client.close()
+        except OSError:
+            pass
 
 
 def _handle_client(
@@ -268,6 +400,12 @@ def _handle_client(
         # Server-side SSLSocket.server_hostname is usually unset; Host header
         # carries the name clients intended (matches SNI in normal browsers).
         host = _sni_or_host_header(tls, headers) or "localhost"
+        from pyproxyfier.admin_ui import handle_admin
+
+        admin = handle_admin(method, path, headers, request_bytes, rules_path=rules_path)
+        if admin is not None:
+            _send_response(tls, admin)
+            return
         shared = _shared_response(path, rules_path=rules_path)
         if shared is not None:
             _send_response(tls, shared)
@@ -280,11 +418,24 @@ def _handle_client(
 
         rule = rule_engine.match(proc, host=host, port=match_port, path=path)
         if rule is not None and rule.action in (Action.MOCK, Action.BLOCK):
-            response = _response_for_rule(rule, repo_root=repo_root)
+            file_root = rules_path.parent if rules_path is not None else repo_root
+            response = _response_for_rule(rule, repo_root=file_root)
             _send_response(tls, response)
         else:
+            origin = rule_engine.origin_for(host, match_port)
+            if not origin:
+                _send_response(
+                    tls,
+                    HttpResponse(
+                        502,
+                        "Bad Gateway",
+                        f"No original A record for {host}.\n".encode("utf-8"),
+                        "text/plain; charset=utf-8",
+                    ),
+                )
+                return
             upstream_port = _upstream_port(match_port)
-            _forward_to_upstream(tls, request_bytes, host, upstream_port)
+            _forward_to_upstream(tls, request_bytes, host, upstream_port, origin)
     finally:
         if tls is not None:
             try:
@@ -367,7 +518,10 @@ def _read_http_request(
             continue
         name, value = line.split(":", 1)
         headers[name.strip().lower()] = value.strip()
-    content_length = int(headers.get("content-length", "0") or "0")
+    try:
+        content_length = int(headers.get("content-length", "0") or "0")
+    except ValueError:
+        content_length = 0
     body_start = header_end
     while len(buf) - body_start < content_length:
         try:
@@ -466,15 +620,18 @@ def _forward_to_upstream(
     request_bytes: bytes,
     host: str,
     port: int,
+    target: str,
 ) -> None:
-    """TLS-connect to the real host and relay the HTTP request/response."""
+    """TLS-connect to the stored origin address and relay the HTTP request/response."""
     upstream_raw: socket.socket | None = None
     upstream: ssl.SSLSocket | None = None
     try:
-        target = _public_ipv4(host)
         upstream_raw = socket.create_connection((target, port), timeout=10)
-        ctx = ssl.create_default_context()
-        upstream = ctx.wrap_socket(upstream_raw, server_hostname=host)
+        if port == 80:
+            upstream = upstream_raw
+        else:
+            ctx = ssl.create_default_context()
+            upstream = ctx.wrap_socket(upstream_raw, server_hostname=host)
         upstream.sendall(request_bytes)
         pending = bytearray()
         headers_done = False
@@ -528,9 +685,12 @@ def _response_for_rule(
 ) -> HttpResponse:
     if rule.action is Action.MOCK:
         assert rule.mock is not None
+        root = repo_root.resolve()
         mock_path = Path(rule.mock.file)
-        if not mock_path.is_absolute():
-            mock_path = repo_root / mock_path
+        mock_path = mock_path.resolve() if mock_path.is_absolute() else (root / mock_path).resolve()
+        if root != mock_path and root not in mock_path.parents:
+            body = b"Mock file is outside the rules folder.\n"
+            return HttpResponse(403, "Forbidden", body, "text/plain; charset=utf-8")
         if not mock_path.is_file():
             logger.warning("MOCK asset missing for rule %r: %s", rule.name, mock_path)
             body = f"Mock file not found: {rule.mock.file}\n".encode("utf-8")
@@ -557,5 +717,7 @@ def _send_response(conn: ssl.SSLSocket, response: HttpResponse) -> None:
     ]
     if response.content_type:
         headers.append(f"Content-Type: {response.content_type}")
+    for name, value in response.extra_headers or []:
+        headers.append(f"{name}: {value}")
     head = ("\r\n".join(headers) + "\r\n\r\n").encode("iso-8859-1")
     conn.sendall(head + response.body)

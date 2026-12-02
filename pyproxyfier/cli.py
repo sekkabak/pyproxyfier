@@ -122,9 +122,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             "127.0.0.1",
             listen_port,
             engine,
-            repo_root=REPO_ROOT,
+            repo_root=rules_path.parent,
             match_port=443,
             process_name_provider=tcp.resolve_process_name,
+            rules_path=rules_path,
+            http_port=80,
         )
     except OSError as exc:
         getattr(crl_thread, "httpd").shutdown()
@@ -134,6 +136,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             remove_fake_route()
         return _fail(f"Failed to listen on 127.0.0.1:{listen_port} ({exc})")
     tcp.mitm_port = mock.port
+    tcp.http_port = 80
 
     try:
         dns.start()
@@ -154,8 +157,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 pass
         return _fail(f"Failed to start WinDivert loops: {exc}")
 
+    from pyproxyfier.admin_ui import ensure_admin_password
+
+    password_path, password, created = ensure_admin_password()
+    password_text = password if created else f"stored in {password_path}"
     print(
         f"pyproxyfier running (rules={rules_path}, MITM 127.0.0.1:{mock.port}). "
+        f"Admin https://127.0.0.1:{mock.port}/pyproxyfier/admin user admin password {password_text}. "
         "Press Ctrl+C to stop."
     )
 
@@ -194,21 +202,37 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _download_server(server: str):
-    """Return ``(ca_path, rules_document)`` from the Linux HTTPS server."""
+    """Return ``(ca_path, rules_document)`` from the Linux server.
+
+    Certificates are fetched over plain HTTP. The rules file is fetched over HTTPS
+    after the CA is trusted.
+    """
     import ssl
     from urllib.request import urlopen
 
     import yaml
 
-    from pyproxyfier.certs import install_shared_ca
+    from pyproxyfier.certs import CRL_HTTP_PORT, LEAVES_DIRNAME, get_data_dir, install_shared_ca
 
-    base = f"https://{server}"
-    insecure = ssl._create_unverified_context()
-    with urlopen(f"{base}/pyproxyfier/ca.crt", context=insecure, timeout=15) as resp:
+    http = f"http://{server}:{CRL_HTTP_PORT}"
+    with urlopen(f"{http}/pyproxyfier/ca.crt", timeout=15) as resp:
         ca_pem = resp.read()
     ca_path = install_shared_ca(ca_pem)
+    with urlopen(f"{http}/pyproxyfier/leaves.txt", timeout=15) as resp:
+        names = [line.strip() for line in resp.read().decode("utf-8").splitlines() if line.strip()]
+    leaves = get_data_dir() / LEAVES_DIRNAME
+    for name in names:
+        if Path(name).name != name:
+            continue
+        dest = leaves / name / "cert.pem"
+        if dest.is_file():
+            continue
+        with urlopen(f"{http}/pyproxyfier/leaves/{name}/cert.pem", timeout=15) as resp:
+            body = resp.read()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
     trusted = ssl.create_default_context(cafile=str(ca_path))
-    with urlopen(f"{base}/pyproxyfier/rules.yaml", context=trusted, timeout=15) as resp:
+    with urlopen(f"https://{server}/pyproxyfier/rules.yaml", context=trusted, timeout=15) as resp:
         text = resp.read().decode("utf-8")
     doc = yaml.safe_load(text)
     if not isinstance(doc, dict):
@@ -245,6 +269,21 @@ def _cmd_run_from_server(args: argparse.Namespace) -> int:
     return _cmd_run_redirect(args, Path(f"https://{server}/pyproxyfier/rules.yaml"), engine, dns, redirect_ip, server=server)
 
 
+def _print_status(host_count: int) -> None:
+    """One line: when rules were last fetched, how many names, and machine CA trust."""
+    from datetime import datetime
+
+    from pyproxyfier.certs import is_ca_installed
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    trusted = "yes" if is_ca_installed() else "no"
+    print(
+        f"status: rules downloaded {stamp}, {host_count} host(s) redirected, "
+        f"CA in machine trust store: {trusted}",
+        flush=True,
+    )
+
+
 def _refresh_mirror(server: str, dns, redirect_ip: str, hosts_fallback: bool) -> None:
     from pyproxyfier.dns_mitm import hosts_from_rules
     from pyproxyfier.rules import load_rules
@@ -252,14 +291,14 @@ def _refresh_mirror(server: str, dns, redirect_ip: str, hosts_fallback: bool) ->
     _ca_path, rules_doc = _download_server(server)
     engine = load_rules(rules_doc, source=f"https://{server}/pyproxyfier/rules.yaml")
     hosts = hosts_from_rules(engine)
-    if hosts == dns.hosts:
-        return
-    dns.replace_hosts(hosts)
-    if hosts_fallback:
-        from pyproxyfier.hosts_fallback import apply_hosts_fallback
+    if hosts != dns.hosts:
+        dns.replace_hosts(hosts)
+        if hosts_fallback:
+            from pyproxyfier.hosts_fallback import apply_hosts_fallback
 
-        apply_hosts_fallback(dns.fake_ip_map, hosts, ip_override=redirect_ip)
-    logging.getLogger(__name__).info("mirrored rules now cover %s", ", ".join(sorted(hosts)) or "(no hosts)")
+            apply_hosts_fallback(dns.fake_ip_map, hosts, ip_override=redirect_ip)
+        logging.getLogger(__name__).info("mirrored rules now cover %s", ", ".join(sorted(hosts)) or "(no hosts)")
+    _print_status(len(hosts))
 
 
 def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, server: str | None = None) -> int:
@@ -289,6 +328,7 @@ def _cmd_run_redirect(args, rules_path: Path, engine, dns, redirect_ip: str, ser
         f"pyproxyfier DNS redirect (rules={rules_path}, {redirect_ip}:443). "
         "Press Ctrl+C to stop."
     )
+    _print_status(len(dns.hosts))
     stop = False
 
     def _sig(_signum: int, _frame: object) -> None:
@@ -328,7 +368,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     """Serve MOCK/BLOCK/DIRECT HTTPS. Intended for a Linux host that can bind 443."""
     import yaml
 
-    from pyproxyfier.certs import configure_crl, get_ca_paths, start_crl_http_server
+    from pyproxyfier.certs import configure_crl, start_crl_http_server
     from pyproxyfier.rules import RuleValidationError, load_rules
     from pyproxyfier.tls_mitm import start_mock_server
 
@@ -357,16 +397,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
             match_port=443,
             process_name="*",
             rules_path=rules_path,
+            default_host=args.advertise,
+            http_port=80,
         )
     except OSError as exc:
         getattr(crl_thread, "httpd").shutdown()
         return _fail(f"Failed to listen on {args.bind}:{args.port} ({exc})")
 
-    ca_cert, _ = get_ca_paths()
+    from pyproxyfier.admin_ui import ensure_admin_password
+
+    password_path, password, created = ensure_admin_password()
+    password_text = password if created else f"stored in {password_path}"
+    published = args.advertise if mock.port == 443 else f"{args.advertise}:{mock.port}"
     print(
         f"pyproxyfier serve {args.bind}:{mock.port} (rules={rules_path}). "
         f"Windows: pyproxyfier.bat run --server {args.advertise}. "
-        f"Publishing https://{args.advertise}/pyproxyfier/ca.crt and rules.yaml. "
+        f"Publishing https://{published}/pyproxyfier/ca.crt and rules.yaml. "
+        f"Admin https://{published}/pyproxyfier/admin user admin password {password_text}. "
         f"CRL {crl_url}. Press Ctrl+C to stop."
     )
     stop = False

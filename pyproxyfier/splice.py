@@ -32,9 +32,10 @@ class _Flow:
 
 
 class TcpSplice:
-    def __init__(self, *, mitm_host: str, mitm_port: int) -> None:
+    def __init__(self, *, mitm_host: str, mitm_port: int, http_port: int | None = None) -> None:
         self.mitm_host = mitm_host
         self.mitm_port = mitm_port
+        self.http_port = http_port
         self._divert = None
         self._send_lock = threading.Lock()
         self._flows: dict[tuple[str, int], _Flow] = {}
@@ -74,10 +75,13 @@ class TcpSplice:
 
     def _open(self, packet) -> None:
         key = (packet.src_addr, packet.src_port)
+        dest_port = self.mitm_port
+        if packet.dst_port == 80 and self.http_port:
+            dest_port = self.http_port
         try:
-            sock = socket.create_connection((self.mitm_host, self.mitm_port), timeout=5)
+            sock = socket.create_connection((self.mitm_host, dest_port), timeout=5)
         except OSError as exc:
-            logger.warning("splice connect %s:%s failed: %s", self.mitm_host, self.mitm_port, exc)
+            logger.warning("splice connect %s:%s failed: %s", self.mitm_host, dest_port, exc)
             return
         sock.settimeout(0.2)
         isn = packet.tcp.seq_num

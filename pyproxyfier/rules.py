@@ -46,12 +46,26 @@ class Rule:
 class RuleEngine:
     """First-match-wins rules evaluator."""
 
-    def __init__(self, rules: Sequence[Rule]) -> None:
+    def __init__(
+        self,
+        rules: Sequence[Rule],
+        origins: Mapping[str, Mapping[int, str]] | None = None,
+    ) -> None:
         self._rules: tuple[Rule, ...] = tuple(rules)
+        self._origins: dict[str, dict[int, str]] = {
+            host.strip().casefold(): dict(ports) for host, ports in (origins or {}).items()
+        }
 
     @property
     def rules(self) -> tuple[Rule, ...]:
         return self._rules
+
+    @property
+    def origins(self) -> dict[str, dict[int, str]]:
+        return {host: dict(ports) for host, ports in self._origins.items()}
+
+    def origin_for(self, host: str, port: int = 443) -> str | None:
+        return self._origins.get(host.strip().casefold(), {}).get(port)
 
     @classmethod
     def from_yaml_file(cls, path: str | Path) -> RuleEngine:
@@ -88,8 +102,10 @@ class RuleEngine:
             return False
         if int(port) not in rule.ports:
             return False
-        if rule.path is not None:
-            if path is None or path != rule.path:
+        if not _path_matches_any(rule.path):
+            wanted = _normalize_path(rule.path)
+            got = _normalize_path(path)
+            if got is None or got != wanted:
                 return False
         return True
 
@@ -145,7 +161,48 @@ def load_rules(data: Any, *, source: str | None = None) -> RuleEngine:
     rules: list[Rule] = []
     for index, item in enumerate(raw_rules):
         rules.append(_parse_rule(item, index=index, source=source))
-    return RuleEngine(rules)
+    return RuleEngine(rules, origins=_parse_origins(data.get("origins"), source=source))
+
+
+def _parse_origins(raw: Any, *, source: str | None) -> dict[str, dict[int, str]]:
+    """Accept ``host: address`` (port 443) or ``host: {443: address, 80: address}``."""
+    where = f" in {source}" if source else ""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise RuleValidationError(f"'origins' must be a host to address mapping{where}")
+    origins: dict[str, dict[int, str]] = {}
+    for host, value in raw.items():
+        if not isinstance(host, str) or not host.strip():
+            raise RuleValidationError(f"'origins' keys must be hostnames{where}")
+        ports: dict[int, str] = {}
+        if isinstance(value, str):
+            ports[443] = _ipv4(value, host, where)
+        elif isinstance(value, Mapping):
+            for port_raw, ip in value.items():
+                port = int(port_raw)
+                if port not in (80, 443):
+                    raise RuleValidationError(
+                        f"'origins' port for {host} must be 80 or 443{where}"
+                    )
+                if not isinstance(ip, str):
+                    raise RuleValidationError(
+                        f"'origins' value for {host} must be an IPv4 address{where}"
+                    )
+                ports[port] = _ipv4(ip, host, where)
+        else:
+            raise RuleValidationError(f"'origins' value for {host} must be an address{where}")
+        origins[host.strip()] = ports
+    return origins
+
+
+def _ipv4(ip: str, host: str, where: str) -> str:
+    try:
+        return str(ipaddress.IPv4Address(ip.strip()))
+    except ValueError as exc:
+        raise RuleValidationError(
+            f"'origins' value for {host} must be an IPv4 address{where}"
+        ) from exc
 
 
 def _parse_rule(item: Any, *, index: int, source: str | None) -> Rule:
@@ -255,6 +312,23 @@ def _parse_rule(item: Any, *, index: int, source: str | None) -> Rule:
         path=path,
         mock=mock,
     )
+
+
+def _normalize_path(path: str | None) -> str | None:
+    """Request paths and rule paths both start with a slash."""
+    if path is None:
+        return None
+    text = path.strip()
+    if not text.startswith("/"):
+        text = "/" + text
+    return text
+
+
+def _path_matches_any(path: str | None) -> bool:
+    """Blank, ``*``, and ``any`` mean every path."""
+    if path is None:
+        return True
+    return path.strip().casefold() in {"", "*", "any"}
 
 
 def _process_matches(pattern: str, process_name: str) -> bool:

@@ -165,6 +165,48 @@ rules:
     assert engine.match("curl.exe", "cdnjs.cloudflare.com", 443, path=None).name == "no-path"
 
 
+def test_blank_star_and_any_match_every_path():
+    for written in ('""', '"*"', '"any"', '"ANY"'):
+        engine = _engine_from_yaml(
+            f"""
+rules:
+  - name: all
+    process: "*"
+    hosts: ["cdnjs.cloudflare.com"]
+    ports: [443]
+    path: {written}
+    action: DIRECT
+"""
+        )
+        assert engine.match(
+            "curl.exe",
+            "cdnjs.cloudflare.com",
+            443,
+            path="/ajax/libs/jquery/4.1.0/jquery.min.js",
+        ).name == "all"
+
+
+def test_path_without_leading_slash_matches():
+    engine = _engine_from_yaml(
+        """
+rules:
+  - name: jquery
+    process: "*"
+    hosts: ["cdnjs.cloudflare.com"]
+    ports: [443]
+    path: ajax/libs/jquery/4.1.0/jquery.min.js
+    action: DIRECT
+"""
+    )
+    hit = engine.match(
+        "curl.exe",
+        "cdnjs.cloudflare.com",
+        443,
+        path="/ajax/libs/jquery/4.1.0/jquery.min.js",
+    )
+    assert hit is not None and hit.name == "jquery"
+
+
 def test_path_exact_match():
     engine = _engine_from_yaml(
         """

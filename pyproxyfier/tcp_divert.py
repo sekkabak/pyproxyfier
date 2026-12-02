@@ -158,7 +158,11 @@ class TcpDivert:
         self._divert = divert
         from pyproxyfier.splice import TcpSplice
 
-        self._splice = TcpSplice(mitm_host=self.mitm_host, mitm_port=self.mitm_port)
+        self._splice = TcpSplice(
+            mitm_host=self.mitm_host,
+            mitm_port=self.mitm_port,
+            http_port=getattr(self, "http_port", None),
+        )
         self._splice.bind_divert(divert)
         self._stop.clear()
         self._thread = threading.Thread(

@@ -1,102 +1,47 @@
 # pyproxyfier
 
-Version 1.0.
+Serves chosen HTTPS URLs from your own files. Other paths on those hosts can be sent to a fixed IP address. Windows does not need a free port 443.
 
-Windows-only Proxifier-lite: process-aware DNS/TCP divert (WinDivert) with local **MOCK** / **BLOCK** / **DIRECT** rules and TLS MITM.
+## What it does
 
-**Not an upstream proxy.** v1 does not support SOCKS/HTTP upstream proxies, GUI installers, or full IPv6.
+- **MOCK** returns a file you uploaded.
+- **BLOCK** refuses a path.
+- **DIRECT** connects to the original A record you typed in. It does not resolve DNS.
+- Windows points the ruled names at the Linux host. IIS can keep port 443.
+- The same program can serve the files on Windows itself when port 443 is free for it.
 
-## Requirements
+## Linux (the files and the admin page)
 
-- **Windows** only
-- **Python 3.11+**
-- **Administrator** elevation for `run` (WinDivert)
-- [WinDivert](https://reqrypt.org/windivert.html) driver available to `pydivert`
-- Local CA installed via `install-ca` for clients to trust MITM leaf certs
-
-## Install
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-# or: pip install -r requirements.txt
+```bash
+cd /opt/pyproxyfier/app
+python3 -m pip install cryptography PyYAML
+sudo python3 -m pyproxyfier serve --advertise 10.0.0.5 --rules config/rules.yaml
 ```
 
-## CLI
+Open `https://10.0.0.5/pyproxyfier/admin` and sign in as `admin`. The password is printed on first start and stored in `certs/admin.password`. Add hosts, A records, and files there.
 
-```powershell
-python -m pyproxyfier doctor --rules config/rules.yaml
-python -m pyproxyfier install-ca
-python -m pyproxyfier uninstall-ca
-python -m pyproxyfier run --rules config/rules.yaml
+## Windows
+
+Run as Administrator, from the portable folder:
+
+```bat
+pyproxyfier.bat run --server 10.0.0.5
 ```
 
-`doctor` checks elevation, WinDivert, CA files/trust store, rules YAML, and bundled assets.  
-`run` requires admin, starts DNS MITM + TCP divert + local HTTPS mock server on loopback.
+Windows downloads the CA and the rules from the Linux host and installs the CA for every account. Then `https://the.host/your/path` is answered by Linux.
 
-## Sample rules
+## Install the Windows service
 
-`config/rules.yaml` ships with **no mocked URLs**. Add a `MOCK` rule for each path and point `mock.file` at a file you provide.
+From an Administrator command prompt in the portable folder, install it so it starts about 30 seconds after every boot and starts now:
 
-## Offline Definition of Done (manual)
-
-Requires **Administrator** shell for `run`, plus CA installed (`install-ca`).
-
-1. Elevate a shell; install CA (click **Yes** on the Windows trust dialog if it appears):
-
-   ```powershell
-   python -m pyproxyfier install-ca
-   ```
-
-2. Start the service (stays in foreground):
-
-   ```powershell
-   python -m pyproxyfier run --rules config/rules.yaml
-   ```
-
-3. Disconnect / disable internet on the NIC (optional but matches offline scenario).
-
-4. In another shell:
-
-   ```powershell
-   curl.exe -sS -o out.bin -w "%{http_code}" https://your.host/your/path
-   fc /b out.bin assets\your-file
-   ```
-
-   Expect HTTP **200** and a body that matches the file in your `MOCK` rule.
-
-5. With **internet enabled**, a path with no `MOCK` rule is **DIRECT** (sent to the real host). Offline, that path returns **502**.
-
-   Expect a normal CDN **200** when online. With NIC offline and only MOCK paths in rules, DIRECT paths return **502** (upstream unreachable).
-
-6. Cleanup:
-
-   ```powershell
-   python -m pyproxyfier uninstall-ca
-   ```
-
-### Process-specific rules
-
-To limit MOCK to `curl.exe`, set `process: curl.exe` on the MOCK rule (see rules engine tests). Confirm with `curl.exe` vs another client.
-
-## Tests
-
-Unit tests pass **without** the WinDivert driver (capture loops are mocked / not started):
-
-```powershell
-pytest -v
+```bat
+install-service.bat 10.0.0.5
 ```
 
-## Non-goals (v1)
+Remove it with:
 
-- Upstream SOCKS/HTTP proxies
-- GUI / system service installer
-- Full IPv6 (AAAA ignored/rejected in DNS MITM)
-- Non-DNS UDP interception
-- Browser extension or per-app proxy settings
+```bat
+install-service.bat remove
+```
 
-## Design / plan
-
-- Spec: `docs/superpowers/specs/2026-11-25-windows-pyproxyfier-lite-design.md`
-- Plan: `docs/superpowers/plans/2026-11-25-windows-pyproxyfier-lite.md`
+Output is written to `service.log` in that folder.

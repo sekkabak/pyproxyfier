@@ -124,6 +124,8 @@ def hosts_from_rules(engine: RuleEngine) -> frozenset[str]:
     for rule in engine.rules:
         for host in rule.hosts:
             hosts.add(_normalize_hostname(host))
+    for host in engine.origins:
+        hosts.add(_normalize_hostname(host))
     return frozenset(hosts)
 
 

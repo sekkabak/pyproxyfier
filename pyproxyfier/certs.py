@@ -162,9 +162,12 @@ def _build_ca(key: rsa.RSAPrivateKey) -> x509.Certificate:
 
 
 def ensure_ca() -> tuple[Path, Path]:
-    """Generate and persist the local CA if missing; return ``(cert_path, key_path)``."""
+    """Generate and persist the local CA if missing; return ``(cert_path, key_path)``.
+
+    An existing certificate or key file is left unchanged.
+    """
     cert_path, key_path = get_ca_paths()
-    if cert_path.is_file() and key_path.is_file():
+    if cert_path.is_file() or key_path.is_file():
         return cert_path, key_path
 
     get_data_dir().mkdir(parents=True, exist_ok=True)
@@ -210,20 +213,8 @@ def issue_leaf(hostname: str) -> tuple[Path, Path]:
         raise ValueError("hostname must be non-empty")
 
     cert_path, key_path = _leaf_paths(host)
-    if cert_path.is_file() and key_path.is_file():
-        try:
-            existing = x509.load_pem_x509_certificate(cert_path.read_bytes())
-            now = _now()
-            if existing.not_valid_before_utc <= now < existing.not_valid_after_utc:
-                san_ext = existing.extensions.get_extension_for_class(
-                    x509.SubjectAlternativeName
-                ).value
-                dns_names = san_ext.get_values_for_type(x509.DNSName)
-                ip_names = [str(ip) for ip in san_ext.get_values_for_type(x509.IPAddress)]
-                if (host in dns_names or host in ip_names) and _leaf_has_crl(existing):
-                    return cert_path, key_path
-        except Exception:
-            pass  # regenerate
+    if cert_path.is_file() or key_path.is_file():
+        return cert_path, key_path
 
     ca_cert, ca_key = _load_ca()
     leaf_key = _generate_rsa_key()
@@ -342,12 +333,39 @@ def start_crl_http_server() -> threading.Thread:
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.split("?", 1)[0] != "/ca.crl":
+            path = self.path.split("?", 1)[0]
+            if path == "/ca.crl":
+                body = der_path.read_bytes()
+                content_type = "application/pkix-crl"
+            elif path == "/pyproxyfier/ca.crt":
+                cert_file, _key = get_ca_paths()
+                if not cert_file.is_file():
+                    self.send_error(404)
+                    return
+                body = cert_file.read_bytes()
+                content_type = "application/x-pem-file"
+            elif path == "/pyproxyfier/leaves.txt":
+                lines = []
+                leaves = get_data_dir() / LEAVES_DIRNAME
+                if leaves.is_dir():
+                    for child in sorted(leaves.iterdir()):
+                        if (child / "cert.pem").is_file():
+                            lines.append(child.name)
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                content_type = "text/plain"
+            elif path.startswith("/pyproxyfier/leaves/") and path.endswith("/cert.pem"):
+                name = path[len("/pyproxyfier/leaves/") : -len("/cert.pem")]
+                leaf = get_data_dir() / LEAVES_DIRNAME / name / "cert.pem"
+                if not leaf.is_file() or name != Path(name).name:
+                    self.send_error(404)
+                    return
+                body = leaf.read_bytes()
+                content_type = "application/x-pem-file"
+            else:
                 self.send_error(404)
                 return
-            body = der_path.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "application/pkix-crl")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
